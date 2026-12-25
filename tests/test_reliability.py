@@ -1088,22 +1088,23 @@ async def test_youtube_link_answer_that_mixes_recordings(tmp_path: Path):
 
 
 async def test_old_database_is_migrated_in_place(tmp_path: Path):
-    import aiosqlite
+    import sqlite3
 
-    async with aiosqlite.connect(tmp_path / "old.db") as conn:
-        await conn.executescript(
-            """
-            CREATE TABLE queue_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, query TEXT NOT NULL,
-              title TEXT NOT NULL DEFAULT '', artists TEXT NOT NULL DEFAULT '', album TEXT NOT NULL DEFAULT '',
-              duration INTEGER NOT NULL DEFAULT 0, dedupe_key TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'webhook',
-              status TEXT NOT NULL DEFAULT 'pending', bot_used TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
-              error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-            INSERT INTO queue_jobs(kind, query, dedupe_key, source, created_at, updated_at) VALUES
-              ('song', 'bulk', 'a', 'playlist_webui', '', ''), ('song', 'live', 'b', 'webhook', '', ''),
-              ('tidal_url', 'old upgrade', 'c', 'upgrade', '', '');
-            """
-        )
-        await conn.commit()
+    conn = sqlite3.connect(tmp_path / "old.db")
+    conn.executescript(
+        """
+        CREATE TABLE queue_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, query TEXT NOT NULL,
+          title TEXT NOT NULL DEFAULT '', artists TEXT NOT NULL DEFAULT '', album TEXT NOT NULL DEFAULT '',
+          duration INTEGER NOT NULL DEFAULT 0, dedupe_key TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'webhook',
+          status TEXT NOT NULL DEFAULT 'pending', bot_used TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
+          error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        INSERT INTO queue_jobs(kind, query, dedupe_key, source, created_at, updated_at) VALUES
+          ('song', 'bulk', 'a', 'playlist_webui', '', ''), ('song', 'live', 'b', 'webhook', '', ''),
+          ('tidal_url', 'old upgrade', 'c', 'upgrade', '', '');
+        """
+    )
+    conn.commit()
+    conn.close()
     db = Database(tmp_path / "old.db")
     await db.init()
     try:
