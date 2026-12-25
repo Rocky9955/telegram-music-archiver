@@ -1,0 +1,5 @@
+fastapi>=0.115,<1.0
+uvicorn>=0.32,<1.0
+telethon>=1.37,<2.0
+aiosqlite>=0.20,<1.0
+cryptg>=0.5,<1.0; python_version >= "3.10" and python_version < "3.14" and platform_machine == "x86_64"

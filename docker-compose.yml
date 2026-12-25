@@ -1,0 +1,13 @@
+services:
+  archiver:
+    build: .
+    container_name: telegram-music-archiver
+    restart: unless-stopped
+    mem_limit: 150m
+    ports:
+      - "${PORT:-8000}:8000"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./data:/app/data

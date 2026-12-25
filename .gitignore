@@ -1,0 +1,20 @@
+# Settings, logins and the library. Never publish these.
+data/
+.env
+*.session
+*.session-journal
+*.db
+*.db-shm
+*.db-wal
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Packages
+*.zip
+*.mpp
+*.apk
