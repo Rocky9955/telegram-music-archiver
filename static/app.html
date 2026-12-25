@@ -1,0 +1,840 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#111113">
+<title>Maestro</title>
+<style>
+:root{color-scheme:dark;--bg:#111113;--panel:#19191c;--line:#2a2a2f;--ink:#f3f2f0;--dim:#a3a1a6;--hot:#ff8944;--ok:#5fcf8b;--bad:#ff7a80;--r:14px}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans","Noto Sans CJK JP","Yu Gothic UI",sans-serif;padding-bottom:env(safe-area-inset-bottom)}
+textarea{resize:none;padding-block:10px!important;line-height:1.4;field-sizing:content;max-height:180px}button,input,select,textarea{font:inherit;color:inherit}
+button{flex-shrink:0;min-height:40px;padding:0 14px;border:1px solid var(--line);border-radius:10px;background:transparent;cursor:pointer;white-space:nowrap}
+button{touch-action:manipulation}button:active{filter:brightness(1.35)}button:hover{border-color:#4a4a52}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
+.main{background:var(--hot);border-color:var(--hot);color:#1c0d03;font-weight:650}.quiet{border-color:transparent;color:var(--dim)}.quiet:hover{color:var(--ink)}
+.red{color:var(--bad)}
+input,select,textarea{width:100%;min-height:44px;padding:0 14px;background:#0c0c0e;border:1px solid var(--line);border-radius:10px;font-size:16px}
+input::placeholder,textarea::placeholder{color:#77757b}
+header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line)}
+header>div,main{max-width:1120px;margin:auto;padding-inline:20px}
+header>div{display:flex;align-items:center;gap:20px;height:60px}
+header b{font-size:17px}
+nav{display:flex;gap:4px;margin-inline-start:auto}nav button{border-color:transparent;color:var(--dim)}nav [aria-current]{color:var(--ink);background:var(--panel)}
+main{padding-block:28px 60px}h1{font-size:26px;line-height:1.15;margin:0 0 4px}h2{font-size:17px;margin:0}p{margin:0}
+.dim{color:var(--dim)}.small{font-size:13px}.row{display:flex;align-items:center;gap:10px}.wrap{flex-wrap:wrap}.grow{flex:1}.end{margin-inline-start:auto}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:18px}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--ok);flex:none}.dot.off{background:var(--hot)}
+.ask{margin:22px 0 28px}.kinds{display:flex;gap:4px;margin-bottom:12px}.kinds button{min-height:36px;border-color:transparent;color:var(--dim)}.kinds [aria-pressed=true]{background:#2a2a2f;color:var(--ink)}
+.ask .row .main{min-height:44px;flex:none}
+.stats{display:flex;gap:8px 36px;flex-wrap:wrap;color:var(--dim);margin-bottom:18px}.stats b{font-size:20px;font-weight:650;color:var(--ink);margin-inline-end:4px}
+.tabs{display:flex;gap:4px;overflow-x:auto;margin:0 0 6px;scrollbar-width:none}.tabs button{min-height:38px;color:var(--dim);border-color:transparent;padding:0 12px}.tabs [aria-pressed=true]{color:var(--ink);background:var(--panel);border-color:var(--line)}
+.item{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 14px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}
+.item strong{font-weight:600;overflow-wrap:anywhere}.item .acts{grid-row:1/3;grid-column:2;display:flex;gap:6px;align-items:center;justify-content:flex-end}.item .acts button{min-height:36px;padding:0 11px}
+.item .more{grid-column:1/-1;margin-top:8px}
+.ghost i{display:block;height:12px;border-radius:6px;background:var(--panel);width:min(260px,70%);margin:6px 0}.ghost i+i{width:min(170px,45%)}
+.lib tbody{transition:opacity .15s}.lib.busy tbody{opacity:.45;transition-delay:.15s}
+.state{font-size:13px}.state.go{color:var(--hot)}.state.ok{color:var(--ok)}.state.bad{color:var(--bad)}
+.bar{height:3px;border-radius:3px;background:var(--line);overflow:hidden;grid-column:1/-1;margin-top:8px}.bar i{display:block;height:100%;background:var(--hot)}
+.edit{display:grid;grid-template-columns:1fr 1fr auto auto;gap:8px}
+.kv{display:flex;justify-content:space-between;gap:12px;padding:5px 0}
+table{width:100%;border-collapse:collapse}th{text-align:start;font-weight:500;color:var(--dim);font-size:13px;padding:8px 10px 8px 0}td{border-top:1px solid var(--line);padding:11px 10px 11px 0;vertical-align:top;overflow-wrap:anywhere}td:last-child,th:last-child{padding-inline-end:0;text-align:end}
+td a{color:var(--hot);text-underline-offset:3px}
+details{border-bottom:1px solid var(--line)}summary{display:flex;align-items:center;gap:12px;padding:16px 0;cursor:pointer;list-style:none}summary::-webkit-details-marker{display:none}summary::after{content:"";width:8px;height:8px;border-right:2px solid var(--dim);border-bottom:2px solid var(--dim);transform:rotate(45deg);margin-inline-start:6px}details[open] summary::after{transform:rotate(225deg)}
+details>div{padding:0 0 22px;display:grid;gap:14px}.two{display:grid;grid-template-columns:1fr 1fr;gap:14px}label{display:block;font-size:13px;color:var(--dim);margin-bottom:5px}
+.log{background:#0c0c0e;border-radius:10px;padding:12px;font:12.5px/1.7 ui-monospace,Consolas,monospace;overflow-x:auto;white-space:pre;color:var(--dim)}
+.check{display:flex;gap:8px;align-items:center;margin:0;color:var(--ink);font-size:14px}.check input{width:18px;min-height:18px;accent-color:var(--hot)}
+.combo{position:relative}.combo ul{position:absolute;z-index:4;inset:calc(100% + 4px) 0 auto;margin:0;padding:4px;list-style:none;max-height:264px;overflow-y:auto;overscroll-behavior:contain;background:#222226;border:1px solid #3a3a41;border-radius:10px;box-shadow:0 12px 30px #0009}
+.combo.up ul{inset:auto 0 calc(100% + 4px)}.combo li{padding:9px 10px;border-radius:7px;cursor:pointer;overflow-wrap:anywhere}.combo li small{display:block;color:var(--dim)}.combo li[aria-selected=true],.combo li:hover{background:#34343a}.combo li.none{color:var(--dim);cursor:default;background:none}
+#tools{margin-inline-start:-14px}#toast{position:fixed;left:50%;bottom:84px;transform:translateX(-50%);background:#f3f2f0;color:#111;padding:10px 16px;border-radius:10px;opacity:0;pointer-events:none;transition:opacity .2s;max-width:90vw}#toast.on{opacity:1}
+[hidden]{display:none!important}
+@media(max-width:600px){header>div,main{padding-inline:16px}main{padding-block:18px 96px}header>div{height:52px}h1{font-size:22px}
+nav{position:fixed;inset:auto 0 0;background:var(--panel);border-top:1px solid var(--line);padding:6px 10px calc(6px + env(safe-area-inset-bottom));margin:0}nav button{flex:1;min-height:46px}nav [aria-current]{background:#2a2a2f}
+.ask{margin:14px 0 20px;padding:14px}.stats{justify-content:space-between;gap:8px;font-size:13px}.stats b{display:block;font-size:18px}.ask form{flex-wrap:wrap}.ask form .main{width:100%}.kinds button{flex:1 1 auto;padding:0 8px}
+.edit,.two{grid-template-columns:minmax(0,1fr)}.item.bad{grid-template-columns:minmax(0,1fr)}.item.bad .acts{grid-row:3;grid-column:1;justify-content:flex-start;margin-top:6px}
+.lib thead{display:none}.lib tr{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 12px;border-top:1px solid var(--line);padding:11px 0}.lib td{border:0;padding:0}.lib td:nth-child(2),.lib td:nth-child(3){grid-column:1;color:var(--dim);font-size:13px}.lib td:nth-child(4){grid-column:2;grid-row:1;font-size:13px;color:var(--dim)}.lib td:nth-child(5){grid-column:2;grid-row:2}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+.pick{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:0 12px;align-items:center;padding:9px 0;border-top:1px solid var(--line);color:var(--ink);font-size:15px;margin:0;cursor:pointer}.pick input{width:20px;min-height:20px;accent-color:var(--hot);margin:0}.pick.have{color:var(--dim);cursor:default}
+.albums{max-height:420px;overflow:auto;margin-top:6px}
+.note{border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:18px}
+.auth{max-width:360px;margin:14vh auto;padding:0 20px}.auth form{display:grid;gap:12px;margin-top:18px}
+button:disabled{opacity:.5;cursor:default}
+.log{max-height:380px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}.log b{font-weight:400;color:var(--ink)}
+.onelink{grid-template-columns:minmax(0,1fr) auto auto}
+</style>
+</head>
+<body>
+<div id="auth" class="auth" hidden>
+  <h1 id="auth-title">Sign in</h1>
+  <p id="auth-text" class="dim">Enter your dashboard password.</p>
+  <form id="auth-form">
+    <input id="auth-pw" type="password" autocomplete="current-password" aria-label="Password" placeholder="Password">
+    <button class="main" id="auth-go">Sign in</button>
+    <p id="auth-err" class="red small" role="alert"></p>
+  </form>
+</div>
+
+<div id="app" hidden>
+<header><div>
+  <b>Maestro</b>
+  <span class="row small dim"><i class="dot off" id="dot"></i><span id="conn">Connecting</span></span>
+  <nav id="nav"><button data-v="home" aria-current="page">Home</button><button data-v="lib">Library</button><button data-v="set">Settings</button></nav>
+</div></header>
+<main>
+<section id="home">
+  <div id="notes"></div>
+  <div class="row"><div><h1 id="headline">Loading</h1><p class="dim" id="sub"></p></div><button class="end" id="pause">Pause</button></div>
+  <div class="panel ask">
+    <div class="kinds" id="kinds"><button data-k="song">Song</button><button data-k="album">Album</button><button data-k="list">Playlist</button><button data-k="artist">Artist</button></div>
+    <form class="row" id="ask"><textarea id="q" rows="1" autocomplete="off" aria-label="What do you want to add?"></textarea><button class="main" id="go"></button></form>
+    <p class="small dim" id="hint" style="margin-top:10px" aria-live="polite"></p>
+    <div id="opts" class="row wrap" style="margin-top:12px;gap:10px 18px" hidden>
+      <label class="check"><input type="checkbox" id="eps">Include EPs</label>
+      <label class="check"><input type="checkbox" id="singles">Include singles</label>
+      <label class="check"><input type="checkbox" id="qobuz">Also look on Qobuz</label>
+      <label class="check"><input type="checkbox" id="apple">Also look on Apple Music</label>
+    </div>
+    <div id="result" style="margin-top:14px" hidden></div>
+  </div>
+  <div class="stats"><div><b id="total">0</b> songs in Maestro</div><div><b id="hires">0</b> Hi-Res</div><div><b id="today">0</b> added today</div></div>
+  <div class="row" id="picks-now" style="margin-bottom:18px" hidden><i class="dot off" data-dot="picks-now"></i><div class="grow"><div>Picked for you</div><div class="small dim" id="s-picks-now"></div></div><button data-picks></button></div>
+  <div class="tabs" id="tabs"><button data-t="active">In progress <span></span></button><button data-t="failed">Needs attention <span></span></button><button data-t="finished">Finished <span></span></button></div><div id="tools" class="row wrap small"></div><div id="items"></div>
+</section>
+
+<section id="lib" hidden>
+  <div class="row wrap" style="margin-bottom:18px"><h1>Library</h1><span class="dim" id="count"></span></div>
+  <div class="row wrap" style="margin-bottom:10px">
+    <div class="grow" style="flex-basis:240px"><input id="find" type="search" placeholder="Search title, artist or album" aria-label="Search library"></div>
+    <div style="width:170px"><select id="quality" aria-label="Quality"><option value="">All qualities</option><option value="hires">Hi-Res only</option><option value="cd">CD quality</option></select></div>
+  </div>
+  <table class="lib" id="songs"><thead><tr><th style="width:32%">Title</th><th style="width:22%">Artist</th><th>Album</th><th style="width:130px">Quality</th><th style="width:70px"></th></tr></thead><tbody id="rows"><tr><td colspan="5" class="dim">Loading</td></tr></tbody></table>
+  <div class="row" style="justify-content:center;margin-top:18px"><button id="more" hidden>Show more</button></div>
+</section>
+
+<section id="set" hidden>
+  <div class="row" style="margin-bottom:14px"><h1>Settings</h1><button class="quiet end" id="out">Sign out</button></div>
+
+  <details><summary><h2>Telegram account</h2><span class="end small dim row"><i class="dot off" data-dot="tg"></i><span id="s-tg"></span></span></summary><div>
+    <p class="dim small">The account that talks to the music bots. The API ID and hash come from my.telegram.org.</p>
+    <div class="two"><div><label for="tg-id">API ID</label><input id="tg-id" inputmode="numeric"></div><div><label for="tg-hash">API hash</label><input id="tg-hash" autocomplete="off"></div></div>
+    <div><label for="tg-phone">Phone number with country code</label><input id="tg-phone" type="tel"></div>
+    <div class="row wrap"><button id="tg-code-send">Send sign-in code</button><button id="tg-reconnect">Reconnect</button><button class="red" id="tg-out">Sign out of Telegram</button></div>
+    <div id="tg-verify" hidden style="display:grid;gap:14px"><div class="two"><div><label for="tg-code">Code from Telegram</label><input id="tg-code" inputmode="numeric" autocomplete="one-time-code"></div><div id="tg-2fa-box" hidden><label for="tg-2fa">Two-step verification password</label><input id="tg-2fa" type="password" autocomplete="off"></div></div><div><button class="main" id="tg-code-ok">Confirm</button></div></div>
+  </div></details>
+
+  <details><summary><h2>BitChord</h2><span class="end"></span></summary><div>
+    <p class="dim small">Paste both into BitChord under Telegram settings, Missing song webhook.</p>
+    <div class="two"><div><label for="wh-url">Webhook address</label><input id="wh-url" readonly></div><div><label for="wh-token">Secret token</label><input id="wh-token" type="password" autocomplete="off" readonly></div></div>
+    <div class="row wrap"><button data-copy="wh-url">Copy address</button><button data-copy="wh-token">Copy token</button><button class="red" id="wh-new">Create a new token</button></div>
+  </div></details>
+
+  <details><summary><h2>Channels and bots</h2><span class="end small dim row"><i class="dot off" data-dot="chats"></i><span id="s-chats"></span></span></summary><div>
+    <p class="dim small">Type a name to search your chats and bots. You can also enter a chat's ID. Use bots you are allowed to use, one for each job.</p>
+    <div class="two">
+      <div><label for="c-arch">Archive channel</label><input id="c-arch" data-pick="chat"></div>
+      <div><label for="c-req">Requests channel</label><input id="c-req" data-pick="chat"></div>
+      <div><label for="c-g1">Group to collect uploads from</label><input id="c-g1" data-pick="chat"></div>
+      <div><label for="c-g2">Group for the backup bot</label><input id="c-g2" data-pick="chat"></div>
+      <div><label for="b-lossless">Tidal and Qobuz bot</label><input id="b-lossless" data-pick="bot"></div>
+      <div><label for="b-alac">Apple Music bot</label><input id="b-alac" data-pick="bot"></div>
+      <div><label for="b-backup">Backup bot</label><input id="b-backup" data-pick="bot"></div>
+      <div><label for="c-timeout">Give up on a song after (seconds)</label><input id="c-timeout" type="number" min="30"></div>
+    </div>
+    <div><button class="main" data-save>Save</button></div>
+  </div></details>
+
+  <details><summary><h2>Tidal</h2><span class="end small dim row"><i class="dot off" data-dot="tidal"></i><span id="s-tidal"></span></span></summary><div>
+    <p class="dim small">The client ID and secret come from developer.tidal.com.</p>
+    <div class="two"><div><label for="t-id">Client ID</label><input id="t-id" autocomplete="off"></div><div><label for="t-secret">Client secret</label><input id="t-secret" type="password" autocomplete="off"></div><div><label for="t-country">Country</label><input id="t-country" maxlength="2"></div></div>
+    <div><button class="main" data-save>Save</button></div>
+  </div></details>
+
+  <details><summary><h2>Qobuz</h2><span class="end small dim row"><i class="dot off" data-dot="qobuz"></i><span id="s-qobuz"></span></span></summary><div>
+    <p class="dim small">Copy X-User-Auth-Token from the Network tab while signed in to play.qobuz.com.</p>
+    <div class="two"><div><label for="q-token">User token</label><input id="q-token" type="password" autocomplete="off"></div><div><label for="q-app">App ID (optional)</label><input id="q-app" autocomplete="off"></div></div>
+    <div class="row wrap"><button class="main" id="q-save">Save and test</button><button class="red" id="q-off">Disconnect</button></div>
+  </div></details>
+
+  <details><summary><h2>Spotify</h2><span class="end small dim row"><i class="dot off" data-dot="spotify"></i><span id="s-spotify"></span></span></summary><div>
+    <p class="dim small">Needed for private playlists and those with more than 100 songs. Copy the sp_dc cookie while signed in to open.spotify.com.</p>
+    <div><label for="sp-dc">sp_dc cookie</label><input id="sp-dc" type="password" autocomplete="off"></div>
+    <div class="row wrap"><button class="main" id="sp-save">Save and test</button><button class="red" id="sp-off">Disconnect</button></div>
+  </div></details>
+
+  <details><summary><h2>Picked for you</h2><span class="end small dim row"><i class="dot off" data-dot="picks"></i><span id="s-picks"></span></span></summary><div>
+    <p class="dim small">Finds songs similar to those you play and saves them before you ask. Songs you ask for always go first. Your user name on listenbrainz.org is enough, no password or token.</p>
+    <label class="check"><input type="checkbox" id="p-on">Run every night from 12 am to 8 am (India time)</label>
+    <div class="two"><div><label for="p-user">ListenBrainz user name</label><input id="p-user" autocomplete="off" autocapitalize="off" spellcheck="false"></div><div><label for="p-rate">Songs per hour, at most</label><input id="p-rate" type="number" min="1" max="240"></div></div>
+    <div class="row wrap"><button class="main" data-save>Save</button><button data-picks></button></div>
+    <p class="dim small">You can start and stop it at any time. A start lasts until 8 am, a stop until 12 am.</p>
+    <div id="picks"></div>
+  </div></details>
+
+  <details><summary><h2>Server</h2><span class="end small dim row"><i class="dot off" data-dot="server"></i><span id="s-server"></span></span></summary><div>
+    <div id="server"></div><div class="row wrap"><button id="rescan">Scan Maestro again</button><span class="small dim" id="scan"></span></div>
+  </div></details>
+
+  <details id="log-box"><summary><h2>Technical log</h2><span class="end"></span></summary><div><div class="log" id="log"></div></div></details>
+</section>
+</main>
+</div>
+<div id="toast" role="status"></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt() + ';');
+const num = n => Number(n || 0).toLocaleString('en');
+const plural = (n, one, many = one + 's') => `${num(n)} ${n === 1 ? one : many}`;
+const store = {
+  get(k, d) { try { return localStorage.getItem(k) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} },
+};
+
+// Only touch the page when something changed, so a refresh never swallows a click.
+function paint(el, html) { if (el.painted !== html) el.innerHTML = el.painted = html; }
+
+function say(text) {
+  $('toast').textContent = text;
+  $('toast').classList.add('on');
+  clearTimeout(say.timer);
+  say.timer = setTimeout(() => $('toast').classList.remove('on'), 3200);
+}
+
+async function api(url, body, { method = body === undefined ? 'GET' : 'POST', timeout = 15000 } = {}) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), timeout);
+  try {
+    const res = await fetch(url, {
+      method, cache: 'no-store', signal: stop.signal, headers: { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && !url.startsWith('/api/auth/')) { showAuth(); throw new Error('Please sign in again.'); }
+    if (!res.ok) throw new Error(data.detail || `The server answered with an error (${res.status}).`);
+    return data;
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('The server took too long to answer.');
+    if (e instanceof TypeError) throw new Error("Can't reach the server.");
+    throw e;
+  } finally { clearTimeout(timer); }
+}
+
+// Run a button's action: no double clicks, and errors are shown.
+async function act(button, work) {
+  if (button) button.disabled = true;
+  try { return await work(); } catch (e) { say(e.message); } finally { if (button) button.disabled = false; }
+}
+
+/* ── Signing in ── */
+let hasPassword = true, poll = null, view = 'home';
+
+function showAuth() {
+  clearInterval(poll);
+  closeLog();
+  for (const k in lists) lists[k] = {};
+  pages.clear();
+  $('app').hidden = true;
+  $('auth').hidden = false;
+  if (!hasPassword) {
+    $('auth-title').textContent = 'Create a password';
+    $('auth-text').textContent = 'It protects this dashboard. Use at least 6 characters.';
+    $('auth-go').textContent = 'Save and continue';
+    $('auth-pw').autocomplete = 'new-password';
+  }
+  $('auth-pw').focus();
+}
+function showApp() {
+  $('auth').hidden = true;
+  $('app').hidden = false;
+  $('auth-pw').value = '';
+  if (location.pathname === '/login') history.replaceState(null, '', '/');
+  go(location.pathname === '/setup' ? 'set' : 'home', true).then(() => loadLibrary());  // have every list ready before it is opened
+  clearInterval(poll);
+  poll = setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('app').hidden) refresh(); });
+$('auth-form').onsubmit = async e => {
+  e.preventDefault();
+  $('auth-err').textContent = '';
+  try {
+    await api(hasPassword ? '/api/auth/login' : '/api/auth/setup-password', { password: $('auth-pw').value });
+    hasPassword = true;
+    showApp();
+  } catch (err) { $('auth-err').textContent = err.message; }
+};
+$('out').onclick = () => act($('out'), async () => { await api('/api/auth/logout', {}); showAuth(); });
+
+/* ── Moving between pages ── */
+function go(name, all) {
+  view = name;
+  for (const v of ['home', 'lib', 'set']) $(v).hidden = v !== name;
+  for (const b of $('nav').children) b.dataset.v === name ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current');
+  $('items').style.minHeight = '';
+  scrollTo(0, 0);
+  if (name === 'lib') loadLibrary();
+  if (name === 'set') loadSettings();
+  return refresh(all);
+}
+$('nav').onclick = e => e.target.dataset.v && go(e.target.dataset.v);
+
+/* ── Home: status ── */
+let status = null, tab = 'active', open = null, asks = 0, answered = 0;
+// The three lists stay in memory: a tab shows its list at once while a fresh copy loads.
+const lists = { active: {}, failed: {}, finished: {} };
+const inTab = k => k === 'active' ? status.running_count + status.pending_count : status[k + '_count'];
+const typing = () => open && open.mode !== 'why';
+
+async function refresh(all = false) {
+  const turn = ++asks, asked = all ? Object.keys(lists) : view === 'home' ? [tab] : [];
+  asked.forEach(loadList);
+  try {
+    const s = await api('/api/status');
+    if (turn < answered) return;
+    answered = turn;
+    status = s;
+  } catch { $('conn').textContent = 'No answer from the server'; $('dot').className = 'dot off'; return; }
+  const s = status, paused = s.worker_paused;
+  $('dot').className = 'dot' + (s.telegram_connected ? '' : ' off');
+  $('conn').textContent = s.telegram_connected ? 'Connected' : 'Telegram is not connected';
+  $('headline').textContent = paused ? 'Downloads are paused'
+    : s.running_count ? plural(s.running_count, 'download') + ' running' : 'Everything is up to date';
+  $('sub').textContent = [
+    s.pending_count && `${num(s.pending_count)} waiting`,
+    s.waiting_copies && `${num(s.waiting_copies)} being saved to Maestro`,
+    s.failed_count && plural(s.failed_count, 'needs attention', 'need attention'),
+  ].filter(Boolean).join(', ') || 'Nothing is waiting';
+  $('pause').textContent = paused ? 'Resume' : 'Pause';
+  $('pause').className = 'end' + (paused ? ' main' : '');
+  $('total').textContent = num(s.library.total);
+  $('hires').textContent = num(s.library.hires);
+  $('today').textContent = num(s.library.today);
+  const c = s.config, bots = c.bot_lossless || c.bot_alac || c.bot_backup;
+  paint($('notes'), (s.routing_configured && bots ? '' :
+      `<div class="note row wrap"><span class="grow">Choose your ${s.routing_configured ? 'bots' : bots ? 'archive channel' : 'archive channel and bots'} to start downloading.</span><button class="main" data-note="setup">Open settings</button></div>`)
+    + (s.failed_copies ? `<div class="note row wrap"><span class="grow">${plural(s.failed_copies, 'song')} couldn't be saved to Maestro.</span><button data-note="copies">Try again</button></div>` : ''));
+  drawTabs();
+  for (const [k, list] of Object.entries(lists)) {
+    const old = Date.now() - (list.at || 0) > 15000;
+    if (!asked.includes(k) && (list.count === inTab(k) || !old)) continue;
+    if (!asked.includes(k)) loadList(k);
+    list.count = inTab(k);
+  }
+  if (view === 'home' && !typing()) drawItems();  // a running song's step comes with the status
+  if (view === 'home' && loadLibrary.total !== s.library.total && Date.now() - loadLibrary.at > 15000) loadLibrary();
+  drawPicks();
+  if (view === 'set') drawServer();
+}
+$('notes').onclick = e => {
+  const what = e.target.dataset.note;
+  if (what === 'setup') go('set');
+  if (what === 'copies') act(e.target, async () => { await api('/api/copies/retry', {}); say('Trying again'); refresh(); });
+};
+$('pause').onclick = () => act($('pause'), async () => {
+  await api(status?.worker_paused ? '/api/queue/resume' : '/api/queue/pause', {});
+  refresh();
+});
+
+/* ── Home: the list ── */
+const SOURCES = [
+  [/^webhook$/, 'Playing in BitChord'], [/^webhook_queue$/, 'Up next in BitChord'],
+  [/album_gap/, 'Missing from an album'], [/webhook_album|album_copy/, 'Album from BitChord'],
+  [/^playlist/, 'Playlist'], [/^discography/, 'Artist'], [/^discovery/, 'Picked for you'],
+];
+const STAGES = { tidal: 'Downloading from Tidal', qobuz: 'Downloading from Qobuz', apple: 'Downloading from Apple Music',
+  spotify: 'Downloading the whole playlist', bots: 'Asking the other bots' };
+
+const source = j => (SOURCES.find(([re]) => re.test(j.source)) || [0, 'You asked'])[1];
+const isLink = j => j.kind.endsWith('_url');
+const name = j => j.kind === 'spotify_playlist' ? j.title : j.title || j.album || j.query;
+
+function reason(j) {
+  const e = j.error || '';
+  if (/copied to the archive/.test(e)) return "Couldn't be saved to Maestro";
+  if (/non-ALAC|lossy|Atmos/i.test(e)) return 'Only a low quality copy exists';
+  if (/@\S+ (tidal|qobuz|apple[^:|]*): /i.test(e)) return "Found, but the bot didn't deliver it";
+  if (/no match|no .*result|not found|no usable link/i.test(e)) return 'Not found in any store';
+  if (/timeout|busy|cooling|rate_limit|unanswered/i.test(e)) return "The bots didn't answer";
+  return 'Download failed';
+}
+function state(j) {
+  if (j.status === 'processing') {
+    if (j.kind === 'spotify_playlist' && j.songs_arrived) return ['go', `${j.songs_arrived} of ${j.songs} arrived`];
+    const lane = Object.values(status?.active_lanes || {}).find(l => l.id === j.id);
+    return ['go', STAGES[lane?.stage] || (isLink(j) ? 'Downloading' : 'Searching the stores')];
+  }
+  if (j.status === 'archiving') return ['go', 'Saving to Maestro'];
+  if (j.status === 'waiting') return ['', 'Comes with an album or playlist'];
+  if (j.status === 'pending') return ['', j.error ? 'Waiting to try again' : 'Waiting'];
+  if (j.status === 'failed') return ['bad', reason(j)];
+  if (j.status === 'cancelled') return ['', 'Cancelled'];
+  if (j.status === 'partial') return ['ok', 'Saved, missing songs are fetched separately'];
+  if (j.status === 'skipped') return ['ok', /already/.test(j.error) ? 'Already in Maestro' : 'Fetched song by song'];
+  return ['ok', 'Saved to Maestro'];
+}
+
+function drawTabs() {
+  const s = status;
+  for (const b of $('tabs').children) {
+    b.setAttribute('aria-pressed', b.dataset.t === tab);
+    if (s) b.lastChild.textContent = num(inTab(b.dataset.t));
+  }
+  if (s) paint($('tools'), {
+    active: s.pending_count ? '<button class="quiet" data-all="cancel">Cancel all waiting</button>' : '',
+    failed: s.failed_count ? '<button class="quiet" data-all="retry">Try all again</button><button class="quiet" data-all="copy">Copy list</button><button class="quiet red" data-all="clear-failed">Remove all</button>' : '',
+    finished: s.finished_count ? '<button class="quiet" data-all="clear">Clear list</button>' : '',
+  }[tab]);
+}
+async function loadList(k) {
+  const list = lists[k], turn = list.asks = (list.asks || 0) + 1;
+  list.at = Date.now();
+  try {
+    const r = await api(k === 'failed' ? '/api/queue/failed?limit=300' : `/api/queue?limit=100&view=${k}`);
+    if (turn < (list.answered || 0)) return;  // a newer answer is already here
+    list.answered = turn;
+    list.items = r.items;
+    if (k === tab && !typing()) drawItems();
+  } catch {}
+}
+function button(label, action, id, cls = '') { return `<button class="${cls}" data-a="${action}" data-i="${id}">${label}</button>`; }
+function drawItems() {
+  const { items } = lists[tab];
+  if (!items) return paint($('items'), '<div class="item ghost"><div><i></i><i></i></div></div>'.repeat(4));
+  paint($('items'), items.map(j => {
+    const [cls, text] = state(j), mode = open?.id === j.id ? open.mode : '', failed = j.status === 'failed';
+    const buttons = failed
+      ? button('Try again', 'retry', j.id) + (j.kind === 'spotify_playlist' ? '' : button('Edit', 'edit', j.id) + button('Use a link', 'link', j.id)) + button('Remove', 'remove', j.id, 'quiet')
+      : ['pending', 'waiting'].includes(j.status) ? button('Cancel', 'cancel', j.id, 'quiet')
+      : j.status === 'cancelled' ? button('Try again', 'retry', j.id, 'quiet') : '';
+    const what = { album: 'Album', alac_album: 'Album', spotify_playlist: 'Spotify playlist' }[j.kind];
+    return `<div class="item ${failed ? 'bad' : ''}">
+      <div><strong>${esc(name(j))}</strong> <span class="dim">${esc([j.artists, what].filter(Boolean).join(', '))}</span></div>
+      <div class="acts">${buttons}</div>
+      <div class="small dim"><span class="state ${cls}">${esc(text)}</span> · ${esc(source(j))}${failed && j.error ? ` · <a href="#" class="dim" data-a="why" data-i="${j.id}">Details</a>` : ''}</div>
+      ${j.kind === 'spotify_playlist' && j.status === 'processing' && j.songs ? `<div class="bar"><i style="width:${100 * j.songs_arrived / j.songs}%"></i></div>` : ''}
+      ${mode === 'why' ? `<p class="more small dim">${j.error.split(' || ').map(esc).join('<br>')}</p>` : ''}
+      ${mode === 'edit' ? `<form class="more edit" data-f="edit" data-i="${j.id}"><input aria-label="${what ? 'Album' : 'Song'}" placeholder="${what ? 'Album' : 'Song'}" value="${esc(name(j))}"><input aria-label="Artist" placeholder="Artist" value="${esc(j.artists)}"><button class="main">Save and try again</button><button type="button" class="quiet" data-a="close">Cancel</button></form>` : ''}
+      ${mode === 'link' ? `<form class="more edit onelink" data-f="link" data-i="${j.id}"><input aria-label="Link" placeholder="Tidal, Qobuz or Apple Music link"><button class="main">Download</button><button type="button" class="quiet" data-a="close">Cancel</button></form>` : ''}
+    </div>`;
+  }).join('') || `<p class="dim" style="padding:26px 0">${{ active: 'Nothing is downloading. Songs you play in BitChord show up here.', failed: 'Nothing needs your attention.', finished: 'Finished downloads show up here.' }[tab]}</p>`);
+}
+$('tabs').onclick = e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  // A shorter list must not make the page jump under the pointer.
+  $('items').style.minHeight = scrollY ? Math.max(0, innerHeight - $('items').getBoundingClientRect().top) + 'px' : '';
+  tab = b.dataset.t; open = null;
+  drawTabs(); drawItems(); loadList(tab);
+};
+const changed = async text => { open = null; if (text) say(text); await refresh(true); };
+$('tools').onclick = e => act(e.target, async () => {
+  const what = e.target.dataset.all;
+  if (what === 'retry') { const r = await api('/api/queue/retry-all-failed', {}); return changed(`Trying ${plural(r.retried, 'download')} again`); }
+  if (what === 'cancel' && confirm('Cancel everything that is waiting?')) { await api('/api/queue/cancel-all-pending', {}); return changed('Cancelled'); }
+  if (what === 'clear' && confirm('Clear this list? Your songs in Maestro stay.')) { await api('/api/queue/clear', {}); return changed('List cleared'); }
+  if (what === 'clear-failed' && confirm('Remove everything that needs attention?')) { await api('/api/queue/clear-failed', {}); return changed('Removed'); }
+  if (what === 'copy') {
+    await navigator.clipboard.writeText((lists[tab].items || []).map(j => [name(j), j.artists].filter(Boolean).join(' - ')).join('\n'));
+    say('List copied');
+  }
+});
+$('items').onclick = e => {
+  const what = e.target.dataset.a, id = Number(e.target.dataset.i);
+  if (!what) return;
+  e.preventDefault();
+  if (what === 'close') open = null;
+  else if (['why', 'edit', 'link'].includes(what)) open = open?.id === id && open.mode === what ? null : { id, mode: what };
+  else return act(e.target, async () => {
+    await api(`/api/queue/${id}${what === 'remove' ? '' : '/' + what}`, what === 'remove' ? undefined : {}, { method: what === 'remove' ? 'DELETE' : 'POST' });
+    await changed({ retry: 'Trying again', cancel: 'Cancelled', remove: 'Removed' }[what]);
+  });
+  drawItems();
+  document.querySelector('.more input')?.focus();
+};
+$('items').onsubmit = e => {
+  e.preventDefault();
+  const form = e.target, [first, second] = [...form.querySelectorAll('input')].map(i => i.value.trim());
+  if (!first) return;
+  act(form.querySelector('.main'), async () => {
+    await api(`/api/queue/${form.dataset.i}/edit-retry`, form.dataset.f === 'edit' ? { title: first, artists: second } : { manual_url: first });
+    await changed('Trying again');
+  });
+};
+
+/* ── Home: adding music ── */
+const KINDS = {
+  song: ['Song - Artist, or a link', 'Add', 'Add several songs at once with one song per line.'],
+  album: ['Album - Artist, or a link', 'Add', 'You can also paste a Tidal, Qobuz or Apple Music link.'],
+  list: ['Spotify, Apple Music or YouTube Music playlist link', 'Add missing songs', 'Songs you already have are skipped.'],
+  artist: ['Artist name or Tidal artist link', 'Show albums', 'You see the albums first and choose which ones to add.'],
+};
+let kind = 'song', found = null;
+
+function setKind(k) {
+  kind = k;
+  for (const b of $('kinds').children) b.setAttribute('aria-pressed', b.dataset.k === k);
+  [$('q').placeholder, $('go').textContent, $('hint').textContent] = KINDS[k];
+  $('opts').hidden = k !== 'artist';
+  $('result').hidden = true;
+}
+$('kinds').onclick = e => e.target.dataset.k && setKind(e.target.dataset.k);
+$('q').oninput = () => {
+  const v = $('q').value;
+  if (!/https?:/.test(v)) return;
+  const k = /playlist/i.test(v) ? 'list' : /tidal\.com\/.*artist\//i.test(v) ? 'artist' : /\/album\//i.test(v) && !/[?&]i=/.test(v) ? 'album' : 'song';
+  if (k !== kind) setKind(k);
+};
+$('q').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('ask').requestSubmit(); } };
+
+for (const [id, on] of [['eps', '1'], ['singles', '0'], ['qobuz', '1'], ['apple', '1']]) {
+  $(id).checked = store.get('artist-' + id, on) === '1';
+  $(id).onchange = () => { store.set('artist-' + id, $(id).checked ? '1' : '0'); $('result').hidden = true; };
+}
+$('ask').onsubmit = e => {
+  e.preventDefault();
+  const text = $('q').value.trim();
+  if (!text || $('go').disabled) return;
+  act($('go'), async () => {
+    if (kind === 'artist') return findAlbums(text);
+    if (kind === 'list') {
+      $('hint').textContent = 'Reading the playlist and checking what you already have.';
+      try {
+        const r = await api('/api/playlist/import', { url: text }, { timeout: 60000 });
+        $('hint').textContent = `${r.name}: ${plural(r.queued, 'song')} added, ${num(r.already_archived)} already in Maestro`
+          + (r.already_queued ? `, ${num(r.already_queued)} already waiting` : '') + `. ${plural(r.total_found, 'song')} in total.`
+          + (r.truncated ? ` The playlist has ${num(r.total_reported)} songs, but only ${num(r.total_found)} could be read.` : '');
+      } catch (err) { $('hint').textContent = KINDS.list[2]; throw err; }
+    } else {
+      const lines = kind === 'album' && !/https?:/.test(text) ? text.split('\n').filter(l => l.trim()).map(l => 'Album: ' + l.trim()).join('\n') : text;
+      const r = await api('/api/queue/manual', { text: lines }, { timeout: 60000 });
+      const count = st => r.results.filter(x => x.status === st).length;
+      const parts = [[count('queued'), 'added'], [count('already_archived'), 'already in Maestro'], [count('already_queued'), 'already waiting'], [count('error'), 'could not be read'], [count('unsupported'), 'not supported']];
+      say(r.results.length === 1 ? { queued: 'Added', already_archived: 'Already in Maestro', already_queued: 'Already waiting', unsupported: 'This kind of link is not supported' }[r.results[0].status] || 'That could not be read'
+        : parts.filter(([n]) => n).map(([n, t]) => `${n} ${t}`).join(', ') || 'Nothing to add');
+    }
+    $('q').value = '';
+    tab = 'active';
+    await changed();
+  });
+};
+
+const search = extra => ({ artist: found?.artist, include_eps: $('eps').checked, include_singles: $('singles').checked, use_qobuz: $('qobuz').checked, use_apple: $('apple').checked, ...extra });
+async function findAlbums(artist) {
+  $('hint').textContent = 'Looking for albums. This can take a moment.';
+  $('result').hidden = true;
+  try {
+    found = { artist };
+    const r = await api('/api/discography/import', search({ dry_run: true }), { timeout: 60000 });
+    found.albums = r.albums;
+    const missing = r.albums.filter(a => a.status !== 'already_downloaded').length;
+    $('result').innerHTML = `<div class="row wrap"><div class="grow"><h2>${esc(r.artist_name)}</h2><span class="dim small">${plural(r.albums.length, 'release')}, ${num(missing)} missing</span></div>
+      ${missing ? '<button class="quiet" id="pick-all"></button><button class="main" id="add"></button>' : ''}</div>
+      <div class="albums">${r.albums.map((a, i) => {
+        const have = a.status === 'already_downloaded';
+        const type = { EP: 'EP', SINGLE: 'Single' }[a.release_type];
+        const facts = [(a.release_date || '').slice(0, 4), type, a.track_count && plural(a.track_count, 'song'), a.is_hires && 'Hi-Res', { tidal: 'Tidal', qobuz: 'Qobuz', apple: 'Apple Music' }[a.platform]];
+        return `<label class="pick ${have ? 'have' : ''}"><input type="checkbox" data-n="${i}" ${have ? 'disabled' : 'checked'}><span>${esc(a.title)}<br><span class="small dim">${esc(facts.filter(Boolean).join(', '))}</span></span><span class="small ${have ? 'dim' : 'state go'}">${have ? 'You have it' : a.status === 'partial' ? 'Songs missing' : 'Missing'}</span></label>`;
+      }).join('') || '<p class="dim">No albums found for this artist.</p>'}</div>`;
+    $('result').hidden = false;
+    countPicked();
+  } finally { $('hint').textContent = KINDS.artist[2]; }
+}
+const boxes = () => [...$('result').querySelectorAll('input:not(:disabled)')];
+function countPicked() {
+  if (!$('add')) return;
+  const n = boxes().filter(b => b.checked).length;
+  $('add').textContent = n ? `Add ${plural(n, 'album')}` : 'Add albums';
+  $('add').disabled = !n;
+  $('pick-all').textContent = n === boxes().length ? 'Select none' : 'Select all';
+}
+$('result').onchange = countPicked;
+$('result').onclick = e => {
+  if (e.target.id === 'pick-all') {
+    const on = boxes().some(b => !b.checked);
+    boxes().forEach(b => { b.checked = on; });
+    countPicked();
+  }
+  if (e.target.id === 'add') act(e.target, async () => {
+    const urls = boxes().filter(b => b.checked).map(b => found.albums[b.dataset.n].url);
+    const r = await api('/api/discography/import', search({ urls }), { timeout: 60000 });
+    $('result').hidden = true;
+    $('q').value = '';
+    tab = 'active';
+    await changed(`${plural(r.queued, 'album')} added` + (r.already_queued ? `, ${r.already_queued} already waiting` : ''));
+  });
+};
+
+/* ── Library ── */
+let shown = 0, asking = 0, drawn = '';
+const pages = new Map();  // the first page of recent searches
+async function loadLibrary(more = false) {
+  if (!status) await refresh();
+  const mine = ++asking;
+  if (!more) { loadLibrary.at = Date.now(); loadLibrary.total = status?.library.total; }
+  const params = new URLSearchParams({ q: $('find').value.trim(), quality: $('quality').value, limit: 50, offset: more ? shown : 0 });
+  const key = String(params);
+  const draw = r => {
+    const same = key + JSON.stringify(r);
+    if (!more && same === drawn) return;  // nothing new: keep the rows, also those added by "Show more"
+    if (!more) drawn = same;
+    const chat = String(status?.config?.archive_channel_id ?? '').replace(/^-100/, '');
+    const html = r.items.map(t => `<tr><td><strong>${esc(t.title)}</strong></td><td>${esc(t.artist)}</td><td class="dim">${esc(t.album)}</td>
+      <td title="${esc(t.format.toUpperCase())}">${t.bit_depth >= 24 ? `Hi-Res ${t.bit_depth}/${t.sample_rate}` : 'CD quality'}</td>
+      <td>${chat && t.archive_msg_id > 0 ? `<a href="https://t.me/c/${chat}/${t.archive_msg_id}" target="_blank" rel="noopener" aria-label="Open ${esc(t.title)} in Telegram">Open</a>` : ''}</td></tr>`).join('');
+    if (more) $('rows').insertAdjacentHTML('beforeend', html);
+    else $('rows').innerHTML = html || '<tr><td colspan="5" class="dim">No songs match.</td></tr>';
+    shown = (more ? shown : 0) + r.items.length;
+    $('count').textContent = params.get('q') || params.get('quality') ? plural(r.total, 'song') + ' found' : plural(r.total, 'song');
+    $('more').hidden = shown >= r.total;
+  };
+  if (!more && pages.has(key)) draw(pages.get(key));
+  $('songs').classList.toggle('busy', !more && !pages.has(key));
+  await act(more ? $('more') : null, async () => {
+    const r = await api('/api/library?' + key);
+    if (!more) {
+      pages.delete(key);
+      pages.set(key, r);
+      if (pages.size > 30) pages.delete(pages.keys().next().value);
+    }
+    if (mine === asking) draw(r);
+  });
+  if (mine === asking) $('songs').classList.remove('busy');
+}
+$('find').oninput = () => { clearTimeout(loadLibrary.timer); loadLibrary.timer = setTimeout(loadLibrary, 300); };
+$('quality').onchange = () => loadLibrary();
+$('more').onclick = () => loadLibrary(true);
+
+/* ── Settings ── */
+const FIELDS = {
+  'tg-id': 'telegram_api_id', 'tg-hash': 'telegram_api_hash', 'tg-phone': 'telegram_phone', 'wh-token': 'webhook_token',
+  'c-arch': 'archive_channel_id', 'c-req': 'requests_channel_id', 'c-g1': 'download_group_1_id', 'c-g2': 'download_group_2_id',
+  'b-lossless': 'bot_lossless', 'b-alac': 'bot_alac', 'b-backup': 'bot_backup', 'c-timeout': 'download_timeout',
+  't-id': 'tidal_client_id', 't-secret': 'tidal_client_secret', 't-country': 'tidal_country',
+  'q-token': 'qobuz_user_auth_token', 'q-app': 'qobuz_app_id', 'sp-dc': 'spotify_sp_dc',
+  'p-on': 'discovery_enabled', 'p-user': 'discovery_user', 'p-rate': 'discovery_per_hour',
+};
+const SAVED = Object.keys(FIELDS).filter(id => !/^(tg|wh)-/.test(id));
+let loaded = false, chats = [];
+
+function light(key, on, text) {
+  document.querySelector(`[data-dot="${key}"]`).className = 'dot' + (on ? '' : ' off');
+  $('s-' + key).textContent = text;
+}
+async function loadSettings() {
+  await act(null, async () => {
+    const s = await api('/api/setup/status'), c = s.config;
+    for (const [id, key] of Object.entries(FIELDS)) setField(id, c[key] ?? '');
+    $('wh-url').value = s.webhook_url;
+    loaded = true;
+    const user = s.account?.username ? '@' + s.account.username : 'Connected';
+    light('tg', s.telegram_connected, s.telegram_connected ? user : 'Not connected');
+    $('tg-reconnect').hidden = s.telegram_connected || !c.telegram_session_saved;
+    const bots = c.bot_lossless || c.bot_alac || c.bot_backup;
+    light('chats', !!(c.archive_channel_id && bots), !c.archive_channel_id ? 'Archive channel missing' : bots ? 'Set up' : 'Bots missing');
+    light('tidal', c.tidal_configured, c.tidal_configured ? 'Set up' : 'Not set up');
+    light('qobuz', c.qobuz_configured, c.qobuz_configured ? 'Connected' : 'Not connected');
+    light('spotify', c.spotify_configured, c.spotify_configured ? 'Connected' : 'Not connected');
+    drawServer();
+    if (s.telegram_connected && !chats.length) loadChats();
+  });
+}
+async function loadChats() {
+  try { chats = (await api('/api/setup/dialogs', undefined, { timeout: 30000 })).dialogs || []; } catch { return; }
+  for (const input of pickers) setField(input.id, valueOf(input.id));
+}
+
+/* Fields for a chat or bot: they show its name and keep its ID or @name in data-value. */
+const pickers = document.querySelectorAll('[data-pick]');
+const handle = d => '@' + d.username.replace(/^@/, '');
+const idOf = (d, input) => input.dataset.pick === 'bot' ? handle(d) : String(d.id);
+const choices = input => chats.filter(d => input.dataset.pick === 'bot' ? d.type === 'bot' && d.username : d.type !== 'bot');
+const valueOf = id => $(id).type === 'checkbox' ? $(id).checked : ($(id).dataset.pick ? $(id).dataset.value || '' : $(id).value).trim();
+
+function setField(id, value) {
+  const input = $(id);
+  if (input.type === 'checkbox') { input.checked = value; return; }
+  if (!input.dataset.pick) { input.value = value; return; }
+  input.dataset.value = value;
+  const chat = input.dataset.pick === 'chat' && chats.find(d => String(d.id) === String(value));
+  input.value = chat ? chat.title : value;
+}
+let closeOpen = () => {};
+for (const input of pickers) {
+  const box = document.createElement('div'), list = document.createElement('ul');
+  let shown = [], at = -1;
+  box.className = 'combo';
+  input.replaceWith(box);
+  box.append(input, list);
+  list.hidden = true;
+  list.id = input.id + '-list';
+  list.setAttribute('role', 'listbox');
+  for (const [k, v] of Object.entries({ role: 'combobox', autocomplete: 'off', spellcheck: 'false', 'aria-expanded': 'false', 'aria-controls': list.id, 'aria-autocomplete': 'list' })) input.setAttribute(k, v);
+
+  const mark = n => {
+    at = n;
+    [...list.children].forEach((li, i) => li.setAttribute('aria-selected', i === at));
+    list.children[at]?.scrollIntoView({ block: 'nearest' });
+  };
+  const draw = text => {
+    closeOpen();
+    closeOpen = close;
+    const q = text.trim().toLowerCase();
+    shown = choices(input).filter(d => !q || `${d.title} ${d.username ? handle(d) : ''} ${d.id}`.toLowerCase().includes(q)).slice(0, 80);
+    list.innerHTML = shown.map(d => `<li role="option">${esc(d.title)}<small>${esc([{ group: 'Group', supergroup: 'Group', channel: 'Channel', bot: 'Bot' }[d.type] || '', d.username && handle(d)].filter(Boolean).join(', '))}</small></li>`).join('')
+      || `<li class="none">${chats.length ? (input.dataset.pick === 'bot' ? 'Nothing found. You can enter a @name.' : "Nothing found. You can enter the chat's ID.") : "Your chats haven't loaded. You can enter an ID."}</li>`;
+    list.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+    // Open upwards when there is no room below, for example above the phone's menu bar.
+    const place = input.getBoundingClientRect(), room = (window.visualViewport?.height || innerHeight) - place.bottom - 70;
+    box.classList.toggle('up', room < 200 && place.top > room + 70);
+    list.scrollTop = 0;
+    mark(-1);
+  };
+  const close = () => { list.hidden = true; input.setAttribute('aria-expanded', 'false'); };
+  const pick = d => { setField(input.id, idOf(d, input)); close(); };
+
+  input.onfocus = () => { input.select(); draw(''); };
+  input.onclick = () => { if (list.hidden) draw(''); };
+  input.oninput = () => { input.dataset.value = input.value.trim(); if (document.activeElement === input) draw(input.value); };
+  input.onblur = () => {
+    close();
+    // A name or @name typed in full counts as choosing it.
+    const typed = input.value.trim().toLowerCase();
+    const same = choices(input).filter(d => d.title.toLowerCase() === typed || (d.username && handle(d).toLowerCase() === typed));
+    if (same.length === 1) setField(input.id, idOf(same[0], input));
+  };
+  input.onkeydown = e => {
+    if (e.key === 'Escape') { close(); return; }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (list.hidden) draw('');
+      if (shown.length) mark((at + (e.key === 'ArrowDown' ? 1 : -1) + shown.length + (at < 0 && e.key === 'ArrowUp' ? 1 : 0)) % shown.length);
+    }
+    if (e.key === 'Enter' && !list.hidden && shown[at]) { e.preventDefault(); pick(shown[at]); }
+  };
+  list.onpointerdown = e => e.pointerType === 'mouse' && e.preventDefault();  // keep the cursor in the field
+  list.onmousedown = e => e.preventDefault();
+  list.onclick = e => { const d = shown[[...list.children].indexOf(e.target.closest('li'))]; if (d) { pick(d); input.blur(); } };
+}
+
+async function save() {
+  if (!loaded) throw new Error("Settings haven't loaded yet. Try again in a moment.");
+  const body = {};
+  for (const id of SAVED) body[FIELDS[id]] = valueOf(id);
+  for (const key of ['archive_channel_id', 'requests_channel_id', 'download_group_1_id', 'download_group_2_id']) body[key] = body[key] || null;
+  body.tidal_country = (body.tidal_country || 'US').toUpperCase();
+  body.download_timeout = Number(body.download_timeout) || 180;
+  body.discovery_per_hour = Number(body.discovery_per_hour) || 100;
+  if (body.discovery_enabled && !body.discovery_user) throw new Error('Enter your ListenBrainz user name first.');
+  for (const id of ['c-arch', 'c-req', 'c-g1', 'c-g2']) {
+    if (valueOf(id) && !/^-?\d+$/.test(valueOf(id))) throw new Error(`Choose "${valueOf(id)}" from the list, or enter its ID.`);
+  }
+  await api('/api/setup/save', body, { timeout: 30000 });
+}
+for (const b of document.querySelectorAll('[data-save]')) b.onclick = () => act(b, async () => { await save(); say('Saved'); await loadSettings(); refresh(); });
+for (const b of document.querySelectorAll('[data-copy]')) b.onclick = () => act(b, async () => { await navigator.clipboard.writeText($(b.dataset.copy).value); say('Copied'); });
+$('wh-new').onclick = () => confirm('Create a new token? BitChord stops working until you paste the new one there.') && act($('wh-new'), async () => {
+  $('wh-token').value = (await api('/api/setup/rotate-webhook-token', {})).webhook_token;
+  say('New token created');
+});
+$('q-save').onclick = () => act($('q-save'), async () => {
+  if (!$('q-token').value.trim()) throw new Error('Paste your Qobuz token first.');
+  await api('/api/setup/qobuz/test', { qobuz_user_auth_token: $('q-token').value.trim(), qobuz_app_id: $('q-app').value.trim() }, { timeout: 30000 });
+  say('Qobuz works'); loadSettings();
+});
+$('q-off').onclick = () => confirm('Disconnect Qobuz?') && act($('q-off'), async () => { await api('/api/setup/qobuz/disconnect', {}); say('Qobuz disconnected'); loadSettings(); });
+$('sp-save').onclick = () => act($('sp-save'), async () => {
+  if (!$('sp-dc').value.trim()) throw new Error('Paste the sp_dc cookie first.');
+  await api('/api/setup/spotify/test', { spotify_sp_dc: $('sp-dc').value.trim() }, { timeout: 30000 });
+  say('Spotify works'); loadSettings();
+});
+$('sp-off').onclick = () => confirm('Disconnect Spotify?') && act($('sp-off'), async () => { await api('/api/setup/spotify/disconnect', {}); say('Spotify disconnected'); loadSettings(); });
+
+$('tg-code-send').onclick = () => act($('tg-code-send'), async () => {
+  await api('/api/setup/telegram/send-code', { api_id: Number($('tg-id').value), api_hash: $('tg-hash').value.trim(), phone: $('tg-phone').value.trim() }, { timeout: 30000 });
+  $('tg-verify').hidden = false;
+  $('tg-code').focus();
+  say('Telegram sent you a code');
+});
+$('tg-code-ok').onclick = () => act($('tg-code-ok'), async () => {
+  const r = await api('/api/setup/telegram/verify', { code: $('tg-code').value.trim(), password: $('tg-2fa').value }, { timeout: 30000 });
+  if (r.needs_2fa) { $('tg-2fa-box').hidden = false; $('tg-2fa').focus(); return say('Enter your two-step verification password too'); }
+  $('tg-verify').hidden = true;
+  $('tg-code').value = $('tg-2fa').value = '';
+  say('Telegram is connected'); loadSettings(); refresh();
+});
+$('tg-reconnect').onclick = () => act($('tg-reconnect'), async () => { await api('/api/setup/telegram/reconnect', {}, { timeout: 30000 }); say('Telegram is connected'); loadSettings(); refresh(); });
+$('tg-out').onclick = () => confirm('Sign out of Telegram? Downloads stop until you sign in again.') && act($('tg-out'), async () => { await api('/api/setup/telegram/logout', {}); say('Signed out of Telegram'); loadSettings(); refresh(); });
+
+function drawPicks() {
+  const p = status?.discovery;
+  if (!p) return;
+  const on = p.state !== 'off', text = p.problem || {
+    off: p.nightly && p.ready ? 'Stopped, starts at 12 am' : 'Stopped', reading: 'Learning what you like', yielding: 'Waiting for other downloads',
+    empty: 'Looking for more songs', running: 'Running until 8 am',
+  }[p.state];
+  light('picks', on && !p.problem, text);
+  light('picks-now', on && !p.problem, text + (p.saved ? `, ${plural(p.saved, 'song')} saved so far` : ''));
+  $('picks-now').hidden = !p.ready;
+  for (const b of document.querySelectorAll('[data-picks]')) {
+    b.textContent = on ? 'Stop' : 'Start now';
+    b.dataset.picks = on ? 'stop' : 'start';
+  }
+  paint($('picks'), p.new == null ? '' : [
+    ['Saved for you', p.saved], ['Played since', p.played], ['Still on the list', p.new],
+    ['Already in Maestro', p.have], ['Not available', p.missing],
+  ].map(([k, v]) => `<div class="kv"><span class="dim">${k}</span><span>${num(v)}</span></div>`).join(''));
+}
+for (const b of document.querySelectorAll('[data-picks]')) b.onclick = () => act(b, async () => {
+  const what = b.dataset.picks;
+  await api('/api/discovery/' + what, {});
+  await refresh();  // a newer answer, so one that was already on its way can't undo it
+  say(what === 'start' ? 'Running until 8 am' : 'Stopped');
+});
+function drawServer() {
+  if (!status) return;
+  const h = status.health || {}, c = status.counters || {}, scan = status.scan || {};
+  const busy = h.cpu_percent > 12;
+  light('server', !busy, busy ? 'Busy' : 'Healthy');
+  $('server').innerHTML = [
+    ['Processor', h.cpu_percent == null ? 'Unknown' : `${h.cpu_percent}% (limit 15%)`], ['Memory', `${h.process_mb || '?'} of 512 MB`],
+    ['Running for', h.uptime_s >= 86400 ? plural(Math.floor(h.uptime_s / 86400), 'day') : h.uptime_s >= 3600 ? plural(Math.floor(h.uptime_s / 3600), 'hour') : plural(Math.floor((h.uptime_s || 0) / 60), 'minute')],
+    ['Songs saved so far', num(c.total_archived)], ['Duplicates skipped', num(c.total_duplicates_skipped)],
+    ['Replaced by better copies', num(c.total_upgraded)], ['Turned away for low quality', num(c.total_rejected)],
+  ].map(([k, v]) => `<div class="kv"><span class="dim">${k}</span><span>${esc(v)}</span></div>`).join('');
+  $('scan').textContent = scan.running ? `Scanning, ${num(scan.scanned)} messages checked` : scan.error ? 'The last scan failed: ' + scan.error
+    : scan.last_scan ? 'Last scan ' + new Date(scan.last_scan).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
+}
+$('rescan').onclick = () => act($('rescan'), async () => { const r = await api('/api/rescan', {}); say(r.ok ? 'Scan started' : r.message); refresh(); });
+
+/* ── Technical log, connected only while it is open ── */
+let feed = null;
+function closeLog() { feed?.close(); feed = null; }
+$('log-box').ontoggle = () => {
+  closeLog();
+  if (!$('log-box').open) return;
+  const box = $('log');
+  box.textContent = '';
+  feed = new EventSource('/api/logs/stream');
+  feed.onmessage = ev => {
+    let e;
+    try { e = JSON.parse(ev.data); } catch { return; }
+    const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+    const line = document.createElement(e.level === 'INFO' ? 'span' : 'b');
+    line.textContent = `${new Date(e.ts).toLocaleTimeString([], { hour12: false })}  ${e.message}\n`;
+    box.append(line);
+    while (box.childNodes.length > 300) box.firstChild.remove();
+    if (stick) box.scrollTop = box.scrollHeight;
+  };
+};
+
+setKind('song');
+(async () => {
+  try {
+    const s = await api('/api/auth/state');
+    hasPassword = s.has_password;
+    s.authenticated ? showApp() : showAuth();
+  } catch { showAuth(); $('auth-err').textContent = "Can't reach the server."; }
+})();
+</script>
+</body>
+</html>
