@@ -379,9 +379,10 @@ class Discovery:
 
     async def _count(self) -> None:
         self._next_count = time.monotonic() + self.COUNT_SECONDS
-        cur = await self.db.conn.execute(
-            "SELECT state, COUNT(*) AS n, SUM(played) AS played FROM discovery_songs GROUP BY state"
+        # Each of these is answered by an index alone, without a look at the songs themselves.
+        found = dict(map(tuple, await self.db.conn.read_aside("SELECT state, COUNT(*) FROM discovery_songs GROUP BY state")))
+        (played,), = await self.db.conn.read_aside(
+            "SELECT COUNT(*) FROM discovery_songs WHERE state='saved' AND played=1"
         )
-        rows = {r["state"]: r for r in await cur.fetchall()}
-        self._counts = {state: int(rows[state]["n"]) if state in rows else 0 for state in ("new", "saved", "have", "missing")}
-        self._counts["played"] = int(rows["saved"]["played"] or 0) if "saved" in rows else 0
+        self._counts = {state: int(found.get(state, 0)) for state in ("new", "saved", "have", "missing")}
+        self._counts["played"] = int(played)

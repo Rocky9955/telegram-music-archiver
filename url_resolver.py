@@ -608,7 +608,7 @@ def score_api_track_candidate(
     cand_low = " ".join(f"{t} {a}" for t, a in names).lower()
     target_all_low = nfkc(f"{target_title} {target_artists}").lower()
     for word in _UNWANTED_CANDIDATE_WORDS:
-        if re.search(rf"\b{re.escape(word)}\b", cand_low) and word not in target_all_low:
+        if word in cand_low and word not in target_all_low and re.search(rf"\b{re.escape(word)}\b", cand_low):
             score -= 45.0
 
     if is_hires_tagged:
@@ -723,7 +723,7 @@ def _score_api_album_name(
         score -= 25.0
 
     for word in _UNWANTED_ALBUM_WORDS:
-        if re.search(rf"\b{re.escape(word)}\b", cand_low) and word not in target_all_low:
+        if word in cand_low and word not in target_all_low and re.search(rf"\b{re.escape(word)}\b", cand_low):
             score -= 45.0
 
     if is_hires_tagged:
@@ -2558,8 +2558,7 @@ class TrackUrlResolver:
             artist_name = str(item.get("artistName") or "").strip()
             raw_url = str(item.get("trackViewUrl") or "").strip()
             track_id = item.get("trackId") or ""
-            url = clean_apple_track_url(raw_url, track_id=track_id)
-            if not track_name or not url:
+            if not track_name or not raw_url:
                 continue
             if _is_unwanted_concert(str(item.get("collectionName") or ""), target_title, target_duration):
                 continue
@@ -2580,6 +2579,9 @@ class TrackUrlResolver:
                 other_names=(names or {}).get(str(track_id), ()),
             )
             if sc < min_accept:
+                continue
+            url = clean_apple_track_url(raw_url, track_id=track_id)
+            if not url:
                 continue
             sc += max(0.0, 2.0 - rank_idx * 0.15)
             cand = ResolvedTrack(

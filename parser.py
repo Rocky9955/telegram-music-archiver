@@ -442,6 +442,13 @@ def _split_bilingual_title(title: str) -> list[str]:
     return variants
 
 
+@lru_cache(maxsize=8192)
+def title_names(title: str) -> frozenset[tuple[str, str]]:
+    """Every (normalized title, version tag) a song can be found under in the Archive."""
+    tag = extract_version_tag(title)
+    return frozenset((norm, tag) for v in _split_bilingual_title(title) if (norm := normalize_title(v)))
+
+
 def split_uploader_title(title: str, artists: str = "") -> tuple[str, str] | None:
     """Read 'Artist - Song' out of a video title whose artist field is only the uploader."""
     text = strip_title_clutter(title)
@@ -522,16 +529,17 @@ def _is_cjk(token: str) -> bool:
     return False
 
 
-def artist_tokens(artist: str | None) -> set[str]:
+@lru_cache(maxsize=4096)
+def artist_tokens(artist: str | None) -> frozenset[str]:
     norm = nfkc(artist).lower().strip()
     if not norm or norm in {"unknown", "unknown artist", "various", "various artists", "va"}:
-        return set()
+        return frozenset()
     tokens: set[str] = set()
     for part in _ARTIST_SPLIT_RE.split(norm):
         cleaned = _strip_punctuation_keep_scripts(part)
         if cleaned and (len(cleaned) >= 2 or _is_cjk(cleaned)):
             tokens.add(cleaned)
-    return tokens
+    return frozenset(tokens)
 
 
 def artists_match(artist_a: str | None, artist_b: str | None) -> bool:
@@ -575,14 +583,15 @@ def title_alone_matches(query: str | None, title: str | None, artist: str | None
 
 def artist_credited(artist_a: str | None, artist_b: str | None) -> bool:
     """True when both credits share a whole artist name, not just a word or part of one."""
+    return bool(_credited_names(artist_a) & _credited_names(artist_b))
 
-    def names(credit: str | None) -> set[str]:
-        plain = _ANY_BRACKET_RE.sub(" ", nfkc(credit or ""))
-        whole = [normalize_artist(plain), normalize_artist(credit)]
-        parts = [normalize_artist(p) for p in _ARTIST_SPLIT_RE.split(plain)]
-        return {re.sub(r"^the ", "", n) for n in (*whole, *parts) if n}
 
-    return bool(names(artist_a) & names(artist_b))
+@lru_cache(maxsize=4096)
+def _credited_names(credit: str | None) -> frozenset[str]:
+    plain = _ANY_BRACKET_RE.sub(" ", nfkc(credit or ""))
+    whole = [normalize_artist(plain), normalize_artist(credit)]
+    parts = [normalize_artist(p) for p in _ARTIST_SPLIT_RE.split(plain)]
+    return frozenset(re.sub(r"^the ", "", n) for n in (*whole, *parts) if n)
 
 
 def make_dedupe_key(title: str, artist: str = "", version_tag: str | None = None) -> str:

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import sqlite3
+import threading
+import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
-
-import aiosqlite
+from typing import Any, AsyncIterator, Iterable
 
 from parser import (
     ParsedTrack,
@@ -63,29 +67,152 @@ def _utc_in(seconds: float) -> str:
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(timespec="seconds")
 
 
+class _Result:
+    """What a statement gave. The rows are read at once, so later changes can't alter them."""
+
+    __slots__ = ("_rows", "rowcount", "lastrowid")
+
+    def __init__(self, cur: sqlite3.Cursor) -> None:
+        self._rows = iter(cur.fetchall() if cur.description else ())
+        self.rowcount, self.lastrowid = cur.rowcount, cur.lastrowid
+
+    async def fetchone(self) -> sqlite3.Row | None:
+        return next(self._rows, None)
+
+    async def fetchall(self) -> list[sqlite3.Row]:
+        return list(self._rows)
+
+
+class _Connection:
+    """SQLite in the event loop's own thread.
+
+    One lookup takes a few dozen microseconds; handing it to another thread and back takes ten times
+    as long. What is slow, reading the whole library or waiting for the disk, uses a second
+    connection in a thread: ``read_aside`` and the checkpoints, which copy the log into the database.
+    """
+
+    TURN_SECONDS = 0.005  # a long row of statements lets other tasks run this often
+    CHECKPOINT_COMMITS = 100
+    LOG_LIMIT = 8 << 20
+
+    def __init__(self, path: str) -> None:
+        self._db = self._open(path)
+        self._aside: sqlite3.Connection | None = None
+        self._path = path
+        self._lock = threading.Lock()
+        self._turn_ends = 0.0
+        self._commits = 0
+        self._together = 0
+        self._checkpoint: asyncio.Future[None] | None = None
+
+    @staticmethod
+    def _open(path: str) -> sqlite3.Connection:
+        db = sqlite3.connect(path, check_same_thread=False)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        return db
+
+    async def _give_way(self) -> None:
+        # Never inside a transaction: another task's commit would save half of it.
+        if time.perf_counter() >= self._turn_ends and not self._together and not self._db.in_transaction:
+            await asyncio.sleep(0)
+            self._turn_ends = time.perf_counter() + self.TURN_SECONDS
+
+    async def execute(self, sql: str, params: Iterable[Any] = ()) -> _Result:
+        result = _Result(self._db.execute(sql, params))
+        await self._give_way()
+        return result
+
+    async def executemany(self, sql: str, params: Iterable[Iterable[Any]]) -> _Result:
+        return _Result(self._db.executemany(sql, params))
+
+    async def executescript(self, sql: str) -> None:
+        self._db.executescript(sql)
+
+    async def commit(self) -> None:
+        if not self._together:
+            self._save()
+            await self._give_way()
+
+    @asynccontextmanager
+    async def together(self) -> AsyncIterator[None]:
+        """Save all changes made inside in one step, with nothing else in between.
+
+        Only this connection's own calls may be awaited inside; they never let another task run here.
+        """
+        self._together += 1
+        try:
+            yield
+        finally:
+            self._together -= 1
+            if not self._together:
+                self._save()
+        await self._give_way()
+
+    def _save(self) -> None:
+        if not self._db.in_transaction:
+            return
+        self._db.commit()
+        self._commits += 1
+        if self._commits >= self.CHECKPOINT_COMMITS and (self._checkpoint is None or self._checkpoint.done()):
+            self._commits = 0
+            self._checkpoint = asyncio.ensure_future(self._empty_log())
+            self._checkpoint.add_done_callback(lambda task: task.cancelled() or task.exception())
+
+    async def _empty_log(self) -> None:
+        """Copy the log into the database file, after which it starts again from the beginning."""
+        await self.read_aside("PRAGMA wal_checkpoint(PASSIVE)")
+        if not self._db.in_transaction and os.path.getsize(f"{self._path}-wal") > self.LOG_LIMIT:
+            # During constant writing the thread never quite gets to the end, so finish it here.
+            self._db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+
+    async def fetch(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
+        return await (await self.execute(sql, params)).fetchall()
+
+    async def read_aside(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
+        """Read committed data in a thread, for statements that take long."""
+        return await asyncio.to_thread(self._read, sql, params)
+
+    def _read(self, sql: str, params: Iterable[Any]) -> list[sqlite3.Row]:
+        with self._lock:
+            if self._aside is None:
+                self._aside = self._open(self._path)
+            return self._aside.execute(sql, params).fetchall()
+
+    async def close(self) -> None:
+        if self._checkpoint is not None:
+            await asyncio.gather(self._checkpoint, return_exceptions=True)
+        with self._lock:
+            if self._aside is not None:
+                self._aside.close()
+                self._aside = None
+        self._db.close()
+
+
 class Database:
     """Lightweight async SQLite store for archived tracks, FIFO queue, and harvester state."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
-        self._conn: aiosqlite.Connection | None = None
+        self._conn: _Connection | None = None
         self._library_stats: dict[str, int] | None = None
         self._library_stats_day = ""
+        self._library_last_id = 0
+        self._library_changes = 0
 
     @property
-    def conn(self) -> aiosqlite.Connection:
+    def conn(self) -> _Connection:
         if self._conn is None:
             raise RuntimeError("Database is not initialized")
         return self._conn
 
     async def init(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = await aiosqlite.connect(str(self.db_path))
-        self._conn.row_factory = aiosqlite.Row
-        await self._conn.execute("PRAGMA journal_mode=WAL")
-        await self._conn.execute("PRAGMA synchronous=NORMAL")
-        await self._conn.execute("PRAGMA busy_timeout=5000")
-        await self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn = _Connection(str(self.db_path))
 
         await self._conn.executescript(
             """
@@ -200,6 +327,8 @@ class Database:
                 norm_artist TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (norm_title, norm_artist, track_id)
             );
+            CREATE INDEX IF NOT EXISTS idx_track_aliases_track
+                ON track_aliases(track_id);
 
             CREATE TABLE IF NOT EXISTS discovery_seeds (
                 key TEXT PRIMARY KEY,
@@ -228,6 +357,10 @@ class Database:
             );
             CREATE INDEX IF NOT EXISTS idx_discovery_songs_next
                 ON discovery_songs(state, distance, votes DESC, heard_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_discovery_songs_seed
+                ON discovery_songs(read, failed, distance, votes DESC, heard_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_discovery_songs_played
+                ON discovery_songs(state) WHERE played=1;
 
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
@@ -538,12 +671,8 @@ class Database:
 
     async def trim_processed_messages(self, keep: int = 50000) -> None:
         await self.conn.execute(
-            """
-            DELETE FROM processed_messages
-            WHERE rowid NOT IN (
-                SELECT rowid FROM processed_messages ORDER BY rowid DESC LIMIT ?
-            )
-            """,
+            # Rows are only ever added at the end and removed at the start, so their numbers have no gaps.
+            "DELETE FROM processed_messages WHERE rowid <= (SELECT MAX(rowid) FROM processed_messages) - ?",
             (keep,),
         )
         await self.conn.commit()
@@ -613,6 +742,10 @@ class Database:
         self, archive_msg_id: int, track: ParsedTrack, commit: bool = True
     ) -> int:
         now = _utc_now()
+        cur = await self.conn.execute("SELECT id FROM tracks WHERE archive_msg_id=?", (int(archive_msg_id),))
+        known = await cur.fetchone()
+        if known is not None:
+            self._library_changed()
         cur = await self.conn.execute(
             """
             INSERT INTO tracks (
@@ -657,10 +790,9 @@ class Database:
                 now,
             ),
         )
-        self._library_stats = None
         if commit:
             await self.conn.commit()
-        return int(cur.lastrowid or 0)
+        return int(known["id"] if known is not None else cur.lastrowid or 0)
 
     async def replace_track_archive(
         self, track_id: int, new_archive_msg_id: int, track: ParsedTrack
@@ -707,7 +839,7 @@ class Database:
                 int(track_id),
             ),
         )
-        self._library_stats = None
+        self._library_changed()
         await self.conn.commit()
 
     async def forget_tracks(self, archive_msg_ids: list[int]) -> int:
@@ -724,34 +856,53 @@ class Database:
             await self.conn.execute(f"DELETE FROM media_mappings WHERE msg_id IN ({marks})", ids)
             cur = await self.conn.execute(f"DELETE FROM tracks WHERE archive_msg_id IN ({marks})", ids)
             removed += cur.rowcount or 0
-        self._library_stats = None
+        self._library_changed()
         await self.conn.commit()
         return removed
 
     async def archive_message_ids(self) -> set[int]:
-        cur = await self.conn.execute("SELECT archive_msg_id FROM tracks")
-        return {int(r["archive_msg_id"]) for r in await cur.fetchall()}
+        return {int(r[0]) for r in await self.conn.read_aside("SELECT archive_msg_id FROM tracks")}
 
     async def get_library_stats(self) -> dict[str, int]:
+        """Counts of the whole library. Songs added since the last time are simply added to them."""
         midnight = _midnight_ist()
-        if self._library_stats is not None and self._library_stats_day == midnight:
-            return dict(self._library_stats)
-        cur = await self.conn.execute(
+        if self._library_stats is None or self._library_stats_day != midnight:
+            changes = self._library_changes
+            stats, last_id = await self._count_library(0, midnight, self.conn.read_aside)
+            if changes != self._library_changes:
+                return stats  # a song was replaced or removed during the count, so count again next time
+            self._library_stats, self._library_last_id, self._library_stats_day = stats, last_id, midnight
+        stats = self._library_stats
+        async with self.conn.together():  # so that no other task counts the same songs at this moment
+            added, last_id = await self._count_library(self._library_last_id, midnight, self.conn.fetch)
+            if last_id:
+                self._library_last_id = last_id
+                for key, count in added.items():
+                    stats[key] += count
+        return dict(stats)
+
+    async def _count_library(self, after_id: int, midnight: str, read: Any) -> tuple[dict[str, int], int]:
+        """Count the tracks with a higher id. Also gives the highest id there is, or 0 without any."""
+        (total, flac, alac, hires, today, last_id), = await read(
             """
             SELECT
-                COUNT(*) AS total,
-                SUM(CASE WHEN format='flac' THEN 1 ELSE 0 END) AS flac,
-                SUM(CASE WHEN format='alac' THEN 1 ELSE 0 END) AS alac,
-                SUM(CASE WHEN bit_depth >= 24 THEN 1 ELSE 0 END) AS hires,
-                SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS today
-            FROM tracks
+                COUNT(*),
+                SUM(format='flac'),
+                SUM(format='alac'),
+                SUM(bit_depth >= 24),
+                SUM(created_at >= ?),
+                MAX(id)
+            FROM tracks WHERE id > ?
             """,
-            (midnight,),
+            (midnight, after_id),
         )
-        row = await cur.fetchone()
-        self._library_stats = {k: int(row[k] or 0) for k in ("total", "flac", "alac", "hires", "today")}
-        self._library_stats_day = midnight
-        return dict(self._library_stats)
+        counts = {"total": total, "flac": flac, "alac": alac, "hires": hires, "today": today}
+        return {k: int(v or 0) for k, v in counts.items()}, int(last_id or 0)
+
+    def _library_changed(self) -> None:
+        """A track that may have been counted already was changed or removed."""
+        self._library_stats = None
+        self._library_changes += 1
 
     async def list_tracks(
         self, search: str = "", limit: int = 50, offset: int = 0, quality: str = ""
@@ -768,14 +919,13 @@ class Database:
         if quality in ("hires", "cd"):
             clauses.append("bit_depth >= 24" if quality == "hires" else "bit_depth < 24")
         where = " AND ".join(clauses)
-        cur = await self.conn.execute(
+        rows = [dict(r) for r in await self.conn.read_aside(
             f"SELECT * FROM tracks WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?", [*params, limit, offset]
-        )
-        rows = [dict(r) for r in await cur.fetchall()]
+        )]
         if len(rows) < limit and (rows or not offset):
             return rows, offset + len(rows)  # this is the last page, so there is nothing left to count
-        cur = await self.conn.execute(f"SELECT COUNT(*) AS c FROM tracks WHERE {where}", params)
-        return rows, int((await cur.fetchone())["c"] or 0)
+        (count,), = await self.conn.read_aside(f"SELECT COUNT(*) FROM tracks WHERE {where}", params)
+        return rows, int(count or 0)
 
     async def find_track_by_id(self, track_id: int) -> dict[str, Any] | None:
         cur = await self.conn.execute("SELECT * FROM tracks WHERE id=? LIMIT 1", (int(track_id),))
@@ -986,18 +1136,15 @@ class Database:
         if not (song_album or "").strip() and not (song_title or "").strip():
             return None
         cur = await self.conn.execute(
-            "SELECT * FROM queue_jobs "
+            "SELECT id, album, title, artists FROM queue_jobs "
             "WHERE kind IN ('album', 'alac_album') AND status IN ('pending', 'processing', 'archiving') "
             "ORDER BY id ASC"
         )
-        for row in await cur.fetchall():
-            d = dict(row)
-            alb_title = str(d.get("album") or d.get("title") or "").strip()
-            alb_artists = str(d.get("artists") or "").strip()
+        for job_id, album, title, artists in await cur.fetchall():
             if song_belongs_to_album(
-                song_title, song_album, alb_title, song_artists, alb_artists
+                song_title, song_album, str(album or title or "").strip(), song_artists, str(artists or "").strip()
             ):
-                return d
+                return await self.get_job(job_id)
         return None
 
     async def cover_songs_with_album(
@@ -1021,8 +1168,9 @@ class Database:
                 album_artists,
             )
         ]
-        for row in covered:
-            await self.cover_job(int(row["id"]), album_job_id)
+        async with self.conn.together():
+            for row in covered:
+                await self.cover_job(int(row["id"]), album_job_id)
         return len(covered)
 
     async def cover_job(self, job_id: int, by_job_id: int) -> None:
@@ -1069,6 +1217,20 @@ class Database:
     async def list_waiting_songs(self) -> list[dict[str, Any]]:
         cur = await self.conn.execute("SELECT * FROM queue_jobs WHERE status='waiting' ORDER BY id")
         return [dict(r) for r in await cur.fetchall()]
+
+    async def waiting_titles(self) -> list[tuple[int, str]]:
+        cur = await self.conn.execute("SELECT id, title FROM queue_jobs WHERE status='waiting' ORDER BY id")
+        return [(int(r[0]), str(r[1])) for r in await cur.fetchall()]
+
+    async def track_names(self, track_id: int) -> set[tuple[str, str]]:
+        """The (normalized title, version tag) pairs under which ``find_archived`` finds this track."""
+        cur = await self.conn.execute(
+            "SELECT norm_title, version_tag FROM tracks WHERE id=? UNION "
+            "SELECT a.norm_title, t.version_tag FROM track_aliases a JOIN tracks t ON t.id=a.track_id "
+            "WHERE a.track_id=?",
+            (int(track_id), int(track_id)),
+        )
+        return {(str(r[0]), str(r[1])) for r in await cur.fetchall()}
 
     async def release_waiting(self) -> int:
         """Requeue songs whose covering job has ended. They check the Archive first, then download alone."""
@@ -1337,14 +1499,14 @@ class Database:
     async def complete_job(
         self, job_id: int, status: str, bot_used: str = "", error: str = ""
     ) -> None:
-        now = _utc_now()
-        await self.conn.execute(
-            "UPDATE queue_jobs SET status=?, bot_used=?, error=?, updated_at=? WHERE id=?",
-            (status, bot_used, error, now, int(job_id)),
-        )
-        await self.conn.commit()
-        if status in _FINAL_STATUSES:
-            await self.release_waiting()
+        async with self.conn.together():
+            await self.conn.execute(
+                "UPDATE queue_jobs SET status=?, bot_used=?, error=?, updated_at=? WHERE id=?",
+                (status, bot_used, error, _utc_now(), int(job_id)),
+            )
+            await self.conn.commit()
+            if status in _FINAL_STATUSES:
+                await self.release_waiting()
 
     async def cancel_job(self, job_id: int) -> bool:
         now = _utc_now()

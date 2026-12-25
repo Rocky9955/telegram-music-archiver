@@ -23,6 +23,7 @@ from parser import (
     normalize_artist,
     normalize_title,
     parse_request_text,
+    title_names,
     tracks_match_for_dedupe,
 )
 
@@ -996,7 +997,8 @@ class Harvester:
         for item, message in zip(batch, results):
             if message is not None:
                 new_id = int(message.id)
-                await self._settle_copy(item, lambda it=item, nid=new_id: self._record_new(it, nid))
+                async with self.db.conn.together():  # Telegram has it, so what is left is only bookkeeping
+                    await self._settle_copy(item, lambda it=item, nid=new_id: self._record_new(it, nid))
         missed = [item for item, message in zip(batch, results) if message is None]
         for idx, item in enumerate(missed):
             if idx:
@@ -1225,13 +1227,19 @@ class Harvester:
 
     async def _settle_waiting_songs(self, row: dict[str, Any]) -> None:
         """Finish songs that were waiting for an album as soon as their track is Archived."""
-        for job in await self.db.list_waiting_songs():
-            hit = await self.db.find_archived(
-                str(job["title"]), str(job["artists"]), int(job["duration"] or 0)
-            )
+        waiting = await self.db.waiting_titles()
+        names = await self.db.track_names(int(row["id"])) if waiting else set()
+        for job_id, title in waiting:
+            if names.isdisjoint(title_names(title)):
+                continue  # only the songs that share a name with the track are worth a look
+            job = await self.db.get_job(job_id)
+            if job is None or job["status"] != "waiting":
+                continue
+            hit = await self.db.find_archived(title, str(job["artists"]), int(job["duration"] or 0))
             if hit is None or int(hit["id"]) != int(row["id"]):
                 continue
             await self._map_to_track(job, row)
+            names = await self.db.track_names(int(row["id"]))  # it goes by this song's name too now
             await self.db.complete_job(int(job["id"]), "done")
             self.logs.info("harvester", f"Job #{job['id']} finished by its album: {job['query']}")
 
