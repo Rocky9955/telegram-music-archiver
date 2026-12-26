@@ -76,3 +76,4 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 ## More documentation
 - [CONTEXT.md](CONTEXT.md): what the terms mean.
 - [docs/plan.md](docs/plan.md): why the server works the way it does.
+- [docs/performance](docs/performance/README.md): flamegraphs and what each step costs.
