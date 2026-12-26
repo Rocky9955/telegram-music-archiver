@@ -616,6 +616,14 @@ def make_album_dedupe_key(album: str, artist: str = "") -> str:
     return f"album:{core}|{na}"
 
 
+def same_length(wanted: int, found: int) -> bool:
+    """Whether BitChord plays a file of this length for that song: it takes up to 10 seconds more or less.
+
+    'Mann Mera' lasts 3:20 in the film and 3:48 as the original. An unknown length rules nothing out.
+    """
+    return not (wanted and found) or abs(int(wanted) - int(found)) <= 10
+
+
 def tracks_match_for_dedupe(
     norm_title_a: str,
     norm_artist_a: str,
@@ -1470,6 +1478,22 @@ def _fuzzy_word_match_ratio(words_a: Sequence[str], words_b: Sequence[str]) -> f
         if wa in words_b or any(_similar_words(wa, wb) for wb in words_b):
             matched += 1
     return matched / max(len(words_a), len(words_b))
+
+
+def names_another_song(title: str, known: Sequence[str]) -> bool:
+    """Whether a store's title belongs to a different song than every ``known`` title of the wanted one.
+
+    Link lookups mix songs up: for 'Beautiful' by Malkit Singh one named his 'Tootak', of the same length.
+    Half of the words have to fit. Titles in two different scripts can't be compared.
+    """
+    comparable = False
+    for other in known:
+        for a in map(normalize_title, split_bilingual_title_variants(title)):
+            for b in map(normalize_title, split_bilingual_title_variants(other)):
+                if a and b and (a in b or b in a or _fuzzy_word_coverage(a.split(), b.split()) >= 0.5):
+                    return False
+        comparable |= bool(normalize_title(other)) and has_foreign_script(other) == has_foreign_script(title)
+    return bool(normalize_title(title)) and comparable
 
 
 def _fuzzy_word_coverage(query_words: Sequence[str], pool_words: Sequence[str]) -> float:

@@ -23,6 +23,7 @@ from parser import (
     normalize_artist,
     normalize_title,
     song_belongs_to_album,
+    same_length,
     split_bilingual_title_variants,
     tracks_match_for_dedupe,
 )
@@ -207,6 +208,8 @@ class Database:
         self._library_stats_day = ""
         self._library_last_id = 0
         self._library_changes = 0
+        # BitChord songs that no store had in their own length. They aren't searched again until the next start.
+        self.only_other_length: set[str] = set()
 
     @property
     def conn(self) -> _Connection:
@@ -1033,6 +1036,17 @@ class Database:
         row = await cur.fetchone()
         return self._format_mapping(row) if row is not None else None
 
+    async def _is_playable(self, mapped: dict[str, Any], duration: int) -> bool:
+        """False when a song is linked to another version of it, and the right one is still worth a search.
+
+        BitChord refuses a file with another length, so for that song nothing is Archived yet.
+        """
+        if mapped["media_id"] in self.only_other_length:
+            return True
+        cur = await self.conn.execute("SELECT duration FROM tracks WHERE archive_msg_id=?", (mapped["msg_id"],))
+        row = await cur.fetchone()
+        return row is None or same_length(int(duration or 0) or mapped["duration"], int(row["duration"] or 0))
+
     async def media_mappings_for(self, media_ids: list[str]) -> dict[str, dict[str, Any]]:
         marks = ",".join("?" for _ in media_ids)
         rows = await self.conn.fetch(f"SELECT * FROM media_mappings WHERE msg_id>0 AND media_id IN ({marks})", media_ids)
@@ -1304,7 +1318,7 @@ class Database:
         if kind == "song":
             if mid:
                 mapped = await self.get_media_mapping(mid)
-                if mapped is not None and int(mapped["msg_id"]) > 0:
+                if mapped is not None and int(mapped["msg_id"]) > 0 and await self._is_playable(mapped, duration):
                     return "already_archived", int(mapped["track_id"] or mapped["msg_id"])
             existing = None
             if title:

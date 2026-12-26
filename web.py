@@ -186,7 +186,8 @@ def create_app(runtime: Any, lifespan: Any = None) -> FastAPI:
         cfg = runtime.config_mgr.config
         if media_id:
             existing_map = await runtime.db.get_media_mapping(media_id)
-            if existing_map is not None and int(existing_map.get("msg_id") or 0) > 0:
+            # It may still name another version of the song than the one that was found now.
+            if existing_map is not None and ref_id == (existing_map["track_id"] or existing_map["msg_id"]) > 0:
                 return existing_map
         archive_chat_id = int(cfg.archive_channel_id or 0)
         if archive_chat_id == 0 or not ref_id:

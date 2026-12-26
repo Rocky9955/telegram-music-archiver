@@ -31,6 +31,7 @@ from parser import (
     nfkc,
     normalize_artist,
     normalize_title,
+    same_length,
     split_bilingual_title_variants,
     strip_title_clutter,
     has_foreign_script,
@@ -187,6 +188,7 @@ class AlbumTrack:
     title: str
     artist: str
     duration: int = 0
+    store: str = "US"  # the Apple store that sells it
 
 
 @dataclass(frozen=True)
@@ -498,6 +500,13 @@ def extract_apple_artist_slug(artist_view_url: str | None) -> str:
         return ""
     slug = urllib.parse.unquote(m.group(1)).replace("-", " ").strip()
     return slug if slug and not slug.isdigit() else ""
+
+
+def _better(new: ResolvedTrack, best: ResolvedTrack | None, wanted: int) -> bool:
+    """Another length is another recording, so the right length counts for more than the exact title."""
+    if best is None:
+        return True
+    return (same_length(wanted, new.duration), new.score) > (same_length(wanted, best.duration), best.score)
 
 
 def _best_title_score(name: str, target_variants: list[str]) -> float:
@@ -963,9 +972,9 @@ class TrackUrlResolver:
                 country,
                 exclude_urls=exclude_urls,
             )
-            if cand is not None and (best is None or cand.score > best.score):
+            if cand is not None and _better(cand, best, int(duration or 0)):
                 best = cand
-                if best.score >= 95.0:
+                if best.score >= 95.0 and same_length(int(duration or 0), best.duration):
                     break
 
         # Tidal's search doesn't say which album a song is from, and a concert recording often has
@@ -1798,7 +1807,7 @@ class TrackUrlResolver:
                 bit_depth=24 if is_hires else (16 if is_lossless else 0),
                 is_hires=is_hires,
             )
-            if best is None or cand.score > best.score:
+            if _better(cand, best, target_duration):
                 best = cand
         return best
 
@@ -1926,9 +1935,9 @@ class TrackUrlResolver:
                     sample_rate=sample_rate,
                     is_hires=is_hires,
                 )
-                if best is None or cand.score > best.score:
+                if _better(cand, best, int(duration or 0)):
                     best = cand
-            if best is not None and best.score >= 95.0:
+            if best is not None and best.score >= 95.0 and same_length(int(duration or 0), best.duration):
                 break
 
         if use_cache and (best is not None or complete):
@@ -2033,8 +2042,8 @@ class TrackUrlResolver:
 
     # ── Apple iTunes Search API ──────────────────────────────────────────────
     #
-    # Songs always come from the US store. The other stores are read only to learn a song's
-    # original-script name, and (for albums) as a last resort when no US source has the album.
+    # Songs and albums come from the US store, or from the Japanese one when nobody else has them. The
+    # other stores are read only to learn a song's original-script name.
 
     async def _itunes_request(self, endpoint: str, params: dict[str, str]) -> list[dict[str, Any]]:
         """Ask iTunes for results. Raises SearchUnavailable instead of pretending nothing was found."""
@@ -2106,8 +2115,10 @@ class TrackUrlResolver:
                 queries = queries[:1]
             for query in queries if best is None else ():
                 results = await self._itunes_search(query, "US", "song")
-                best = self._pick_best_itunes_candidate(results, t_clean, a_clean, int(duration or 0), "US")
-                if best is not None:
+                found = self._pick_best_itunes_candidate(results, t_clean, a_clean, int(duration or 0), "US")
+                if found is not None and _better(found, best, int(duration or 0)):
+                    best = found
+                if best is not None and same_length(int(duration or 0), best.duration):
                     break
                 for item in results:
                     seen.setdefault(str(item.get("trackId") or ""), item)
@@ -2117,6 +2128,29 @@ class TrackUrlResolver:
                 best = self._pick_best_itunes_candidate(
                     items, t_clean, a_clean, int(duration or 0), "US", names=names
                 )
+        except SearchUnavailable:
+            return best
+        self._cache_set(cache_key, best)
+        return best
+
+    async def resolve_itunes_japan(self, title: str, artists: str = "", duration: int = 0) -> ResolvedTrack | None:
+        """Find a song in the Japanese store. It has songs that the US store lacks, many Indian ones among them."""
+        t_clean, a_clean, length = (title or "").strip(), (artists or "").strip(), int(duration or 0)
+        if not t_clean:
+            return None
+        cache_key = ("apple_jp", t_clean.lower(), a_clean.lower(), length)
+        cached_ok, cached_val = self._cache_get(cache_key)
+        if cached_ok:
+            return cached_val
+        best: ResolvedTrack | None = None
+        try:
+            for query in self._build_search_queries(t_clean, a_clean)[:2]:
+                results = await self._itunes_search(query, "JP", "song")
+                found = self._pick_best_itunes_candidate(results, t_clean, a_clean, length, "JP")
+                if found is not None and _better(found, best, length):
+                    best = found
+                if best is not None and same_length(length, best.duration):
+                    break
         except SearchUnavailable:
             return best
         self._cache_set(cache_key, best)
@@ -2305,8 +2339,9 @@ class TrackUrlResolver:
                 continue
             if _LIVE_ALBUM_RE.search(str(item.get("collectionName") or "")) and "live" not in title.lower():
                 score -= 5.0
-            scored.append((-score, rank, item))
-        return [item for _, _, item in sorted(scored, key=lambda s: s[:2])]
+            fits = same_length(duration, int(round(int(item.get("trackTimeMillis") or 0) / 1000)))
+            scored.append((not fits, -score, rank, item))
+        return [item for *_, item in sorted(scored, key=lambda s: s[:3])]
 
     async def _artist_ids(self, artists: str, store: str) -> set[str]:
         """Apple's IDs for an artist name in one store."""
@@ -2408,12 +2443,16 @@ class TrackUrlResolver:
 
     async def track_details(self, platform: str, item_id: str) -> AlbumTrack | None:
         """What a store calls the track behind a link, or None when it can't be read."""
+        store = "US"
         if platform == "apple":
             try:
-                items = await self._itunes_request("lookup", {"id": item_id, "country": "US"})
+                for store in ("US", "JP"):
+                    items = await self._itunes_request("lookup", {"id": item_id, "country": store})
+                    item = next((i for i in items if i.get("trackName")), {})
+                    if item:
+                        break
             except SearchUnavailable:
                 return None
-            item = next((i for i in items if i.get("trackName")), {})
             title, artist = str(item.get("trackName") or ""), str(item.get("artistName") or "")
             seconds = round(int(item.get("trackTimeMillis") or 0) / 1000)
         elif platform == "qobuz":
@@ -2433,7 +2472,7 @@ class TrackUrlResolver:
                 if str(i.get("type") or "").lower() == "artists" and (i.get("attributes") or {}).get("name")
             )
             seconds = parse_iso8601_duration(item.get("duration"))
-        return AlbumTrack(title, artist, seconds) if title else None
+        return AlbumTrack(title, artist, seconds, store) if title else None
 
     @staticmethod
     def _with_version(title: str, version: str) -> str:
@@ -2603,7 +2642,7 @@ class TrackUrlResolver:
                 artist_slug=slug,
                 names=(names or {}).get(str(track_id), ()),
             )
-            if best is None or cand.score > best.score:
+            if _better(cand, best, target_duration):
                 best = cand
         return best
 

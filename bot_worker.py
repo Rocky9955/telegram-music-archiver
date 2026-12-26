@@ -43,6 +43,7 @@ from parser import (
     limit_artists_for_query,
     make_dedupe_key,
     normalize_artist,
+    names_another_song,
     normalize_title,
     parse_link_lookup,
     parse_status_board,
@@ -51,6 +52,7 @@ from parser import (
     pick_best_alac_result,
     pick_best_backup_result,
     pick_best_lossless_button,
+    same_length,
     split_bilingual_title_variants,
     split_uploader_title,
     strip_title_clutter,
@@ -154,6 +156,15 @@ def _priority(job: dict[str, Any]) -> int:
     return int(job.get("priority", PRIORITY_BULK))
 
 
+def _clock(seconds: int) -> str:
+    return f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
+
+
+def _in_japan(url: str) -> bool:
+    """The backup bot has only the US store, so links to the Japanese one are for the Apple Music bot alone."""
+    return "music.apple.com/jp/" in url
+
+
 def _unrequested(job: dict[str, Any]) -> bool:
     """A song picked from the listening history that nobody has asked for so far."""
     return _priority(job) >= PRIORITY_DISCOVERY
@@ -178,6 +189,7 @@ class SongRequest:
     failed_platforms: set[str] = field(default_factory=set)  # had the song, but couldn't deliver it
     backup_failed: bool = False  # it couldn't deliver the Apple link either
     backup_first: bool = False  # its Apple link goes there before anywhere else
+    other_length: list[tuple[str, ResolvedTrack]] = field(default_factory=list)  # stores with another version only
     retry_after: float = 0.0
 
     @property
@@ -1122,7 +1134,7 @@ class BotWorker:
             is_album = "/album/" in url.lower() and "/track/" not in url.lower()
         ok, reason, got = await self._download(platform, url, "" if title == url else title)
         asked_backup = False
-        if not ok and platform == "apple" and not is_album and self._backup_ready():
+        if not ok and platform == "apple" and not (is_album or _in_japan(url)) and self._backup_ready():
             item_id = extract_url_item_id(url)
             # With songs in line there, look in the other stores first, when they can be searched for it.
             if not self._backup_links or not item_id or not await self.resolver.track_details(platform, item_id):
@@ -1272,6 +1284,7 @@ class BotWorker:
             "tidal": lambda s: self._try_catalog(s, "tidal"),
             "qobuz": lambda s: self._try_catalog(s, "qobuz"),
             "apple": lambda s: self._try_catalog(s, "apple"),
+            "japan": lambda s: self._try_catalog(s, "japan"),
             "names": self._try_other_name,
             "search": self._try_alac_search,
             "backup": self._try_backup,
@@ -1286,19 +1299,24 @@ class BotWorker:
             lane = "apple_1"
         if lane == self.BACKUP_LANE and _unrequested(job):
             song.backup_first = True
-            order = ("apple", "tidal", "qobuz")
+            order = ("apple", "tidal", "qobuz", "japan")
         elif lane == self.BACKUP_LANE and not cjk:
-            order = ("backup", "tidal", "qobuz", "apple", "names", "search", "video")
+            order = ("backup", "tidal", "qobuz", "apple", "japan", "names", "search", "video")
         elif lane.startswith("apple") and not cjk:
-            order = ("apple", "tidal", "qobuz", "names", "search", "backup", "video")
+            order = ("apple", "tidal", "qobuz", "japan", "names", "search", "backup", "video")
         else:
-            order = ("tidal", "qobuz", "apple", "names", "search", "backup", "video")
+            order = ("tidal", "qobuz", "apple", "japan", "names", "search", "backup", "video")
         for name in order:
             if name in self.SLOW_STEPS and _unrequested(job):
                 continue
+            if song.other_length and name in ("search", "backup"):
+                continue  # Apple Music was asked already, and the menus don't always tell the length
             if name not in (failed or {}) and await steps[name](song):
                 return
-        await self._fail(job, song.errors, song.retry_after)
+        # A store that was only busy may have the right version, so it is asked again first.
+        busy = song.retry_after > 0 and int(job.get("attempts") or 0) < self.MAX_POSTPONES
+        if busy or not await self._take_other_length(song):
+            await self._fail(job, song.errors, song.retry_after)
 
     async def _wait_for(self, job: dict[str, Any], other_id: int, what: str) -> None:
         # Links this job had claimed are free again, or two jobs could wait for each other forever.
@@ -1315,8 +1333,11 @@ class BotWorker:
             return False
         self._release_urls(song.id)
         await self.harvester.map_request(song.context, track)
-        await self.db.complete_job(song.id, "skipped", error="already archived")
-        self.logs.info("worker", f"Job #{song.id} already archived; skipping: {song.job['query']}")
+        have = "already archived"
+        if not same_length(song.duration, track["duration"]):
+            have = f"only another version is archived ({_clock(track['duration'])} instead of {_clock(song.duration)})"
+        await self.db.complete_job(song.id, "skipped", error=have)
+        self.logs.info("worker", f"Job #{song.id} {have}; skipping: {song.job['query']}")
         return True
 
     async def _handled_elsewhere(self, song: SongRequest, hit: ResolvedTrack) -> bool:
@@ -1336,23 +1357,35 @@ class BotWorker:
             del self._url_owner[url]
 
     def _store_usable(self, platform: str) -> bool:
-        if platform == "apple":
+        if platform in ("apple", "japan"):
             return self._alac_available()
         return self._lossless_available() and getattr(self.resolver, f"{platform}_configured")()
 
     async def _try_catalog(self, song: SongRequest, platform: str) -> bool:
         """Find the song in one catalog and have the matching bot download that exact link."""
-        label = {"tidal": "Tidal", "qobuz": "Qobuz", "apple": "Apple Music"}[platform]
+        label = {"tidal": "Tidal", "qobuz": "Qobuz", "apple": "Apple Music", "japan": "Apple Music Japan"}[platform]
+        if platform == "japan" and (
+            "apple" in song.failed_platforms or getattr(self.resolver, "resolve_itunes_japan", None) is None
+        ):
+            return False
         if not self._store_usable(platform) and not (platform == "apple" and song.backup_first):
             return False
         song.asked_platforms.add(platform)
-        resolve = getattr(self.resolver, "resolve_itunes" if platform == "apple" else f"resolve_{platform}")
+        lookup = {"apple": "resolve_itunes", "japan": "resolve_itunes_japan"}.get(platform, f"resolve_{platform}")
+        resolve = getattr(self.resolver, lookup)
         self._set_stage("")
         hit: ResolvedTrack | None = None
+        other: ResolvedTrack | None = None
         for title, artist in song.identities:
             hit = await resolve(title, artist, song.duration)
+            if hit is not None and not same_length(song.duration, hit.duration):
+                hit, other = None, other or hit
             if hit is not None:
                 break
+        store = "apple" if platform == "japan" else platform
+        if hit is None and other is not None:
+            self._set_aside(song, store, other)
+            return False
         if hit is None:
             pause = getattr(self.resolver, "pause_remaining", lambda: 0.0)()
             if pause > 0:
@@ -1368,7 +1401,28 @@ class BotWorker:
             "worker",
             f"Job #{song.id}: found on {label} ({hit.title} — {hit.artist}, score {hit.score:.1f}): {hit.url}",
         )
-        return await self._download_song(song, platform, hit)
+        return await self._download_song(song, store, hit)
+
+    def _set_aside(self, song: SongRequest, platform: str, hit: ResolvedTrack) -> None:
+        """This store has another version of the song. Another store, or the YouTube link, may have the right one."""
+        if any(hit.url == known.url for _, known in song.other_length):
+            return
+        song.other_length.append((platform, hit))
+        lengths = f"{_clock(hit.duration)} instead of {_clock(song.duration)}"
+        song.errors.append(f"{platform}: only another version ({lengths})")
+        self.logs.info("worker", f"Job #{song.id}: another version on {platform} ({hit.title}, {lengths}): {hit.url}")
+
+    async def _take_other_length(self, song: SongRequest) -> bool:
+        """Nobody has the song in the right length, as with many music videos: take the version there is."""
+        for platform, hit in song.other_length:
+            if platform in song.failed_platforms:
+                continue
+            song.learn(hit)
+            if platform == "apple" and not _in_japan(hit.url):
+                song.apple_url = hit.url
+            if await self._download_song(song, platform, hit):
+                return True
+        return False
 
     async def _try_other_name(self, song: SongRequest) -> bool:
         """No store knows the song by this name: learn its catalog name, then ask the stores again."""
@@ -1400,7 +1454,7 @@ class BotWorker:
         ]
         if not song.identities:
             song.identities = [(found.title, found.artist)]
-        for platform in ("tidal", "qobuz", "apple"):
+        for platform in ("tidal", "qobuz", "apple", "japan"):
             if platform not in song.failed_platforms and await self._try_catalog(song, platform):
                 return True
         # The bots are still asked for the requested name first: it may be one the user typed by hand.
@@ -1408,9 +1462,12 @@ class BotWorker:
         return False
 
     async def _download_song(self, song: SongRequest, platform: str, hit: ResolvedTrack) -> bool:
+        if song.media_id and not song.failed_platforms and not same_length(song.duration, hit.duration):
+            self.db.only_other_length.add(song.media_id)
         if await self._handled_elsewhere(song, hit):
             return True
-        if platform == "apple" and song.backup_first and self._backup_ready():
+        us_apple = platform == "apple" and not _in_japan(hit.url)
+        if us_apple and song.backup_first and self._backup_ready():
             if await self._send_to_backup(song, hit.url):
                 return True
         bot = self._bot_name(platform)
@@ -1422,7 +1479,7 @@ class BotWorker:
         song.failed_platforms.add(platform)
         song.retry_after = max(song.retry_after, self._retry_delay(platform, reason))
         self.logs.warn("worker", f"Job #{song.id}: {bot} failed for {hit.url} ({reason})")
-        return platform == "apple" and await self._retry_on_backup(song, hit.url)
+        return us_apple and await self._retry_on_backup(song, hit.url)
 
     def _backup_ready(self) -> bool:
         return (
@@ -1563,14 +1620,20 @@ class BotWorker:
             item_id = extract_url_item_id(url)
             if not item_id or (platform == "apple" and not self._alac_available()):
                 continue
+            # One answer can mix recordings, such as the album version on Apple and a demo on Qobuz.
+            linked = await self.resolver.track_details(platform, item_id)
             if platform == "apple":
-                url = f"https://music.apple.com/us/song/track/{item_id}"
+                if linked is None and getattr(self.resolver, "pause_remaining", lambda: 0.0)() <= 0:
+                    song.errors.append(f"{bot} /altlinks: the apple link isn't sold in the US or Japan")
+                    continue
+                url = f"https://music.apple.com/{(linked.store if linked else 'US').lower()}/song/track/{item_id}"
             else:
                 url = {"tidal": "https://tidal.com/browse/track/", "qobuz": "https://open.qobuz.com/track/"}[
                     platform
                 ] + item_id
-            # One answer can mix recordings, such as the album version on Apple and a demo on Qobuz.
-            linked = await self.resolver.track_details(platform, item_id)
+            if linked and names_another_song(linked.title, [*(t for t, _ in song.identities), info["title"]]):
+                song.errors.append(f"{bot} /altlinks: the {platform} link is another song ({linked.title} — {linked.artist})")
+                continue
             title, length = (linked.title, linked.duration) if linked else (info["title"], info["duration"])
             wanted = song.duration or info["duration"]
             if extract_version_tag(title) != song.context["version_tag"] or (
@@ -1601,6 +1664,9 @@ class BotWorker:
                 hit = await resolve(*name, asked)
                 # Half or double the length is another recording, such as a loop or a snippet.
                 if hit is None or (length and hit.duration and not 0.6 <= hit.duration / length <= 1.6):
+                    continue
+                if not same_length(length, hit.duration):
+                    self._set_aside(song, platform, hit)
                     continue
                 song.learn(hit)
                 self.logs.info("worker", f"Job #{song.id}: found as {hit.title} — {hit.artist}: {hit.url}")
@@ -1856,7 +1922,8 @@ class BotWorker:
     ) -> tuple[bool, str]:
         cfg = self.config_mgr.config
         timeout, idle = float(cfg.download_timeout), float(cfg.album_idle_timeout)
-        if bot_id == self._bot_id("alac") and not is_album:
+        # The bot needs longer for the Japanese store, and nobody else is left who could deliver the song.
+        if bot_id == self._bot_id("alac") and not is_album and not _in_japan(url):
             timeout = min(timeout, self.ALAC_SONG_TIMEOUT)
         if "/playlist/" in url:
             # Songs the bot can't find never arrive, so its "Finished" ends the wait and not a count.
