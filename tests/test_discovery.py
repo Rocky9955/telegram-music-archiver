@@ -66,6 +66,7 @@ async def start(rig, monkeypatch, listens, per_hour=3600):
     )
     rig.cfg.update(discovery_enabled=True, discovery_user="someone", discovery_per_hour=per_hour)
     rig.w.running = True
+    rig.w.pick_bots = lambda: ["lossless"]  # test_three_bots.py has the others
     d = Discovery(rig.cfg, rig.db, rig.w, rig.catalog, rig.logs, rig.wake)
     d.RADIO_GAP = d.COUNT_SECONDS = 0.0
     d._now = lambda: india(1, 2)  # at night
@@ -75,7 +76,7 @@ async def start(rig, monkeypatch, listens, per_hour=3600):
 async def fetch_all(rig, d, rounds=12):
     order = []
     for _ in range(rounds):
-        d._next_song = 0.0
+        d._next_song.clear()
         await d.step()
         while (job := await rig.db.claim_next_job()) is not None:
             order.append(job["title"])
@@ -143,7 +144,7 @@ async def test_stopping_takes_waiting_songs_back_and_lets_running_ones_finish(tm
         d = await start(rig, monkeypatch, [listen("A")])
         await d.step()
         running = await rig.db.claim_next_job()
-        d._next_song = 0.0
+        d._next_song.clear()
         await d.step()
         d.stop_now()
         await d.rest()
@@ -191,7 +192,7 @@ def test_start_and_stop_from_the_dashboard(tmp_path: Path):
         assert client.post("/api/discovery/start", json={}).json()["state"] == "running"
         assert client.get("/api/status").json()["discovery"]["state"] == "running"
         assert client.post("/api/discovery/stop", json={}).json()["state"] == "off"
-        for asked, kept in ((240, 240), (900, 240), (0, 1)):
+        for asked, kept in ((360, 360), (900, 360), (0, 1)):
             saved = client.post("/api/setup/save", json={"discovery_per_hour": asked}).json()
             assert saved["config"]["discovery_per_hour"] == kept
 
@@ -292,12 +293,12 @@ async def test_never_more_than_two_at_once(tmp_path: Path, monkeypatch):
     async with Rig(tmp_path, Client(), taste) as rig:
         d = await start(rig, monkeypatch, [listen("A")])
         for _ in range(10):
-            d._next_song = 0.0
+            d._next_song.clear()
             await d.step()
         assert len(await rig.db.list_queue()) == 2
         # Songs that wait for a bot to recover don't hold up the rest.
         await rig.db.postpone_job(1, 300, "timeout")
-        d._next_song = 0.0
+        d._next_song.clear()
         await d.step()
         assert len(await rig.db.list_queue()) == 3
 
