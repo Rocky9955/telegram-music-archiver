@@ -4,6 +4,7 @@ import asyncio
 import re
 import time
 from collections import OrderedDict, deque
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -19,6 +20,7 @@ from parser import (
     ParsedRequest,
     make_album_dedupe_key,
     make_dedupe_key,
+    names_a_store,
     nfkc,
     normalize_artist,
     normalize_title,
@@ -1548,6 +1550,35 @@ class Harvester:
             self.wake_event.set()
         return outcomes
 
+    async def _index(self, message: Any) -> bool:
+        """Note a song that is in the archive already. False for anything else."""
+        attrs = extract_message_audio_attrs(message)
+        if not attrs:
+            return False
+        accepted, _, track = evaluate_bot_audio(bot_kind="archive_scan", **attrs)
+        if not accepted or track is None:
+            return False
+        if names_a_store(track.artist, track.caption):
+            known = await self.db.find_track_by_msg(int(message.id))
+            if known is not None:  # it may have been corrected since
+                track = replace(track, artist=known["artist"], norm_artist=known["norm_artist"], album=track.album or known["album"])
+        await self.db.upsert_track(int(message.id), track, commit=False)
+        return True
+
+    async def index_new(self) -> int:
+        """Index what reached the archive after the newest song in the database, as after a restored backup."""
+        channel = self.config_mgr.config.archive_channel_id
+        newest = max(await self.db.archive_message_ids(), default=0)
+        if self.client is None or channel is None or not newest:
+            return 0
+        added = 0
+        async for message in self.client.iter_messages(channel, min_id=newest, reverse=True):
+            added += await self._index(message)
+            if added % 100 == 0:
+                await self.db.commit()
+        await self.db.commit()
+        return added
+
     async def scan_archive(self, force: bool = False) -> dict[str, Any]:
         """Index existing Archive Channel history into SQLite (once on startup, or manual rescan)."""
         cfg = self.config_mgr.config
@@ -1576,14 +1607,7 @@ class Harvester:
                 async for message in self.client.iter_messages(cfg.archive_channel_id):
                     scanned += 1
                     present.add(int(message.id))
-                    attrs = extract_message_audio_attrs(message)
-                    if attrs:
-                        accepted, _, track = evaluate_bot_audio(
-                            bot_kind="archive_scan", **attrs
-                        )
-                        if accepted and track is not None:
-                            await self.db.upsert_track(int(message.id), track, commit=False)
-                            indexed += 1
+                    indexed += await self._index(message)
                     if scanned % 100 == 0:
                         await self.db.commit()
                         self.scan_state["scanned"] = scanned

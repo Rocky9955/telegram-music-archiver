@@ -28,6 +28,10 @@ _Avoid_: Random downloader, recommendations
 **Picked Song**:
 A song Discovery chose. It becomes an ordinary request as soon as someone asks for it.
 
+**Daily Picks**:
+The songs BitChord shows as today's "Picked for you" playlist: Picked Songs that are Archived and were never played.
+_Avoid_: Mix, recommendations, Discovery list
+
 **Radio**:
 The list of about 50 songs YouTube Music plays after a given song. Discovery counts each Radio a song appears in as one vote.
 _Avoid_: Mix, playlist
@@ -55,6 +59,10 @@ _Avoid_: Failed album, incomplete download
 **Archive**:
 The private Telegram channel holding the one kept copy of each track.
 _Avoid_: Library, archive channel
+
+**Backup**:
+A copy of the database in the owner's Saved Messages. It holds Mappings and names, not songs and not logins.
+_Avoid_: Snapshot, export
 
 **Mapping**:
 The link from a BitChord song to the message ID of its Archived track.

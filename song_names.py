@@ -21,6 +21,7 @@ from parser import (
 )
 
 SEARCH_URL = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
+QUEUE_URL = "https://music.youtube.com/youtubei/v1/music/get_queue?prettyPrint=false"
 RADIO_URL = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false"
 _SONGS_ONLY = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
 _ARTISTS_ONLY = "EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D"
@@ -35,6 +36,7 @@ class SongName:
     video_id: str = ""
     album: str = ""
     artist_id: str = ""
+    cover: str = ""
 
 
 _CONTEXT = {"client": {"clientName": "WEB_REMIX", "clientVersion": "1.20260101.01.00", "hl": "en", "gl": "US"}}
@@ -48,6 +50,10 @@ def radio_body(video_id: str) -> bytes:
     return json.dumps(
         {"context": _CONTEXT, "videoId": video_id, "playlistId": f"RDAMVM{video_id}", "isAudioOnly": True}
     ).encode()
+
+
+def queue_body(video_ids: list[str]) -> bytes:
+    return json.dumps({"context": _CONTEXT, "videoIds": video_ids}).encode()
 
 
 def _seconds(length: str) -> int:
@@ -75,7 +81,10 @@ def parse_radio(data: Any) -> list[SongName]:
                 video = str(item.get("videoId") or "")
                 if title and credit[0] and video and kind == "MUSIC_VIDEO_TYPE_ATV":
                     album = credit[1] if len(credit) >= 3 else ""
-                    found.append(SongName(title, credit[0], _seconds(text(item.get("lengthText"))), video, album))
+                    pictures = (item.get("thumbnail") or {}).get("thumbnails") or [{}]
+                    cover = re.sub(r"=w\d+-h\d+", "=w544-h544", str(pictures[-1].get("url") or ""))
+                    length = _seconds(text(item.get("lengthText")))
+                    found.append(SongName(title, credit[0], length, video, album, cover=cover))
                 return
             for value in node.values():
                 walk(value)

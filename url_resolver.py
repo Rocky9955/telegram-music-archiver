@@ -2184,6 +2184,16 @@ class TrackUrlResolver:
 
     async def similar_songs(self, video_id: str) -> list[song_names.SongName]:
         """About 50 songs that YouTube Music plays after this one. Raises SearchUnavailable without an answer."""
+        songs = await self._read_songs(song_names.RADIO_URL, song_names.radio_body(video_id))
+        return [s for s in songs if s.video_id != video_id]
+
+    async def songs_by_id(self, video_ids: list[str]) -> list[song_names.SongName]:
+        """What YouTube Music knows about these songs, in one request. Raises SearchUnavailable without an answer."""
+        return await self._read_songs(song_names.QUEUE_URL, song_names.queue_body(video_ids))
+
+    async def _read_songs(self, url: str, body: bytes) -> list[song_names.SongName]:
+        if self.names_paused():
+            raise SearchUnavailable("it refused an earlier request")
         headers = {
             "Content-Type": "application/json",
             "Origin": "https://music.youtube.com",
@@ -2192,9 +2202,7 @@ class TrackUrlResolver:
 
         def _read() -> tuple[int, list[song_names.SongName]]:
             # Half a megabyte of JSON: read here, in its own thread, so nothing else has to wait for it.
-            status, _, raw = self._http_fetch(
-                "POST", song_names.RADIO_URL, headers, song_names.radio_body(video_id), self._HTTP_TIMEOUT * 2
-            )
+            status, _, raw = self._http_fetch("POST", url, headers, body, self._HTTP_TIMEOUT * 2)
             return status, song_names.parse_radio(json.loads(raw)) if status == 200 else []
 
         try:
@@ -2204,7 +2212,7 @@ class TrackUrlResolver:
         if status != 200:
             self._pause_names(status)
             raise SearchUnavailable(f"HTTP {status}")
-        return [s for s in songs if s.video_id != video_id]
+        return songs
 
     async def _youtube_artist_id(self, artists: str, headers: dict[str, str]) -> str:
         key = ("youtube_artist", artists.lower())

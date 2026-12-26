@@ -14,13 +14,14 @@ import asyncio
 import json
 import time
 import urllib.parse
+from collections import Counter
 from typing import Any
 
 import netutil
 from config import ConfigManager
 from db import PRIORITY_DISCOVERY, Database
 from harvester import LogBuffer
-from parser import clean_text, extract_version_tag, make_dedupe_key, normalize_artist, normalize_title
+from parser import clean_text, extract_version_tag, has_foreign_script, make_dedupe_key, normalize_artist, normalize_title
 from song_names import SongName
 from url_resolver import SearchUnavailable, TrackUrlResolver
 
@@ -45,8 +46,9 @@ class Discovery:
     RADIO_RETRY_MAX = 3600.0
     LIST_LOW = 300  # look beyond the history when fewer songs than this are left
     COUNT_SECONDS = 60.0  # the list gets long, so it isn't counted at every step
-    MAX_ACTIVE = 2  # songs being downloaded at the same time
-    MAX_ASKED = 20  # including those that wait to be tried again
+    MAX_ACTIVE = 2  # songs one bot is downloading at the same time
+    MAX_PER_BOT = 120  # songs an hour
+    MAX_ASKED = 30  # including those that wait to be tried again
     MAX_COPIES_WAITING = 10
     MAX_SONG_SECONDS = 900
     PLAYED_VOTES = 1000  # a song from the history that isn't in the Archive goes first
@@ -72,7 +74,7 @@ class Discovery:
         self._next_history = 0.0
         self._next_radio = 0.0
         self._radio_failures = 0
-        self._next_song = 0.0
+        self._next_song: dict[str, float] = {}  # bot -> when it gets another one
         self._next_count = 0.0
         self._state = "reading"
         self._problem = ""
@@ -185,22 +187,31 @@ class Discovery:
             await self._read_radio()
         if now >= self._next_count:
             await self._count()
-        if now < self._next_song or active >= self.MAX_ACTIVE:
+        bots = self.worker.pick_bots()
+        due = [b for b in bots if now >= self._next_song.get(b, 0.0) and active[b] < self.MAX_ACTIVE]
+        if bots and not due:
             return
+        spare = self.worker.spare_bots()
         if (
             asked >= self.MAX_ASKED
-            or not self.worker.has_spare_capacity()
+            or not spare
             or await self.db.requested_work_due()
             or (await self.db.copy_counts())["pending"] >= self.MAX_COPIES_WAITING
         ):
             self._state = "yielding"
             return
-        if await self._ask_next():
-            gap = 3600.0 / max(1, self.config_mgr.config.discovery_per_hour)
-            self._next_song = max(self._next_song, now - gap) + gap
+        # A bot that has trouble simply misses its turns. The others don't get more for that.
+        gap = 3600.0 / min(self.MAX_PER_BOT, max(1, self.config_mgr.config.discovery_per_hour) / len(bots))
+        for bot in due:
+            if bot not in spare:
+                continue
+            if not await self._ask_next(bot):
+                if not sum(active.values()):
+                    self._state = "reading" if await self._next_seed() else "empty"
+                return
+            # A turn that came a few seconds late doesn't delay the next one.
+            self._next_song[bot] = max(self._next_song.get(bot, now), now - gap / 4) + gap
             self._state = "running"
-        elif not active:
-            self._state = "reading" if await self._next_seed() else "empty"
 
     # ── Learning what the owner likes ─────────────────────────────────────────
 
@@ -323,15 +334,17 @@ class Discovery:
 
     # ── Downloading ───────────────────────────────────────────────────────────
 
-    async def _ask_next(self) -> bool:
-        """Queue the most promising song the Archive doesn't have. False when there is none left."""
+    async def _ask_next(self, bot: str) -> bool:
+        """Have ``bot`` get the most promising song the Archive doesn't have. False when there is none left."""
         while True:
-            cur = await self.db.conn.execute(
-                "SELECT * FROM discovery_songs WHERE state='new' ORDER BY distance, votes DESC, heard_at DESC LIMIT 1"
+            songs = await self.db.conn.fetch(
+                "SELECT * FROM discovery_songs WHERE state='new' ORDER BY distance, votes DESC, heard_at DESC LIMIT 20"
             )
-            song = await cur.fetchone()
-            if song is None:
+            if not songs:
                 return False
+            # Apple's search needs several tries for a title in another script, and it allows few.
+            easy = (s for s in songs if bot == "lossless" or not has_foreign_script(s["title"]))
+            song = next(easy, songs[0])
             status, job_id = await self.db.enqueue_job(
                 kind="song",
                 query=f"{song['title']} {song['artists']}".strip(),
@@ -344,6 +357,7 @@ class Discovery:
                 norm_artist=normalize_artist(song["artists"]),
                 version_tag=extract_version_tag(song["title"]),
                 media_id=song["video_id"],
+                store=bot,
             )
             queued = status == "queued"
             await self._mark(song["key"], "asked" if queued else "have", int(job_id or 0) if queued else 0)
@@ -358,18 +372,19 @@ class Discovery:
         )
         await self.db.commit()
 
-    async def _settle(self) -> tuple[int, int]:
-        """Note how the songs asked for turned out. Returns how many are under way, without and with those paused."""
+    async def _settle(self) -> tuple[Counter[str], int]:
+        """Note how the songs asked for turned out. Returns how many each bot is busy with, and all that aren't over."""
         cur = await self.db.conn.execute(
-            "SELECT s.*, j.status, j.next_try_at > strftime('%Y-%m-%dT%H:%M:%S', 'now') AS paused "
+            "SELECT s.*, j.status, j.store, j.next_try_at > strftime('%Y-%m-%dT%H:%M:%S', 'now') AS paused "
             "FROM discovery_songs s LEFT JOIN queue_jobs j ON j.id=s.job_id WHERE s.state='asked'"
         )
-        active = asked = 0
+        active: Counter[str] = Counter()
+        asked = 0
         for song in await cur.fetchall():
             status = song["status"]
             if status in ("pending", "processing", "archiving", "waiting"):
                 asked += 1
-                active += not (status == "pending" and song["paused"])
+                active[song["store"]] += not (status == "pending" and song["paused"])
                 continue
             state = {"done": "saved", "partial": "saved", "skipped": "have"}.get(status, "missing")
             if status is None and await self.db.find_archived(song["title"], song["artists"], song["duration"]):

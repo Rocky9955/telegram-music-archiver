@@ -517,6 +517,15 @@ def normalize_artist(artist: str | None) -> str:
     return _strip_punctuation_keep_scripts(text)
 
 
+_STORE_LINE_RE = re.compile(r"\bplatform\b\W*(\w[\w ]*)", re.IGNORECASE)
+
+
+def names_a_store(artist: str | None, caption: str | None) -> bool:
+    """Does the file name the store it is from ('Tidal') where the artist belongs?"""
+    store = _STORE_LINE_RE.search(nfkc(caption))
+    return store is not None and bool(artist) and normalize_artist(artist) == normalize_artist(store[1])
+
+
 def _is_cjk(token: str) -> bool:
     for ch in token:
         cp = ord(ch)

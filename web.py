@@ -13,6 +13,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
+from backup import BackupError
 from db import PRIORITY_LIVE
 from config import hash_password, sign_session, verify_password, verify_session
 from parser import (
@@ -428,6 +429,13 @@ def create_app(runtime: Any, lifespan: Any = None) -> FastAPI:
             },
         )
 
+    @app.get("/picks")
+    @app.get("/missing/picks")
+    async def webhook_picks(request: Request, day: str = "") -> Response:
+        """Today's playlist. ``day`` is the one BitChord has: when it is the same, no songs are sent."""
+        _require_webhook_auth(request)
+        return _packed_json(request, await runtime.picks.today(day))
+
     @app.get("/events")
     @app.get("/missing/events")
     async def webhook_events(request: Request, since_seq: int = 0) -> StreamingResponse:
@@ -716,6 +724,8 @@ def create_app(runtime: Any, lifespan: Any = None) -> FastAPI:
             "counters": counters,
             "scan": runtime.harvester.scan_state,
             "discovery": runtime.discovery.status(),
+            "backup": runtime.backup.status(),
+            "picks": await runtime.picks.status(),
             "config": runtime.config_mgr.public_summary(),
         }
 
@@ -763,6 +773,23 @@ def create_app(runtime: Any, lifespan: Any = None) -> FastAPI:
     async def api_discovery_stop(_: str = Depends(require_admin)) -> dict[str, Any]:
         runtime.discovery.stop_now()
         return runtime.discovery.status()
+
+    @app.get("/api/backup")
+    async def api_backup(_: str = Depends(require_admin)) -> dict[str, Any]:
+        return await runtime.backup.overview()
+
+    @app.post("/api/backup/{what}")
+    async def api_backup_start(what: str, request: Request, _: str = Depends(require_admin)) -> dict[str, Any]:
+        try:
+            if what == "save":
+                runtime.backup.save_now()
+            elif what == "restore":
+                runtime.backup.restore(int((await _json_body(request)).get("id") or 0))
+            else:
+                raise HTTPException(status_code=404, detail="Not found")
+        except (BackupError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return runtime.backup.status()
 
     @app.post("/api/queue/retry-all-failed")
     async def api_queue_retry_all_failed(_: str = Depends(require_admin)) -> dict[str, Any]:
@@ -991,6 +1018,21 @@ def create_app(runtime: Any, lifespan: Any = None) -> FastAPI:
             search=q, limit=max(1, min(limit, 200)), offset=max(0, offset), quality=quality
         )
         return _packed_json(request, {"items": rows, "total": total})
+
+    @app.get("/api/library/artists")
+    async def api_library_unnamed(request: Request, _: str = Depends(require_admin)) -> Response:
+        """Files that name a store in place of the artist."""
+        return _packed_json(request, {"items": await runtime.artists.unnamed()})
+
+    @app.post("/api/library/artists")
+    async def api_library_artists(request: Request, _: str = Depends(require_admin)) -> dict[str, Any]:
+        """Correct tracks: {"items": [{"id": 1, "artist": "Real name", "album": "Only used when there is none"}]}"""
+        items = (await _json_body(request)).get("items")
+        try:
+            items = [{"id": int(i["id"]), "artist": str(i["artist"]), "album": i.get("album")} for i in items]
+        except (TypeError, KeyError, ValueError, AttributeError):
+            raise HTTPException(status_code=400, detail="A list of items with id and artist is expected.") from None
+        return {"corrected": await runtime.db.correct_artists(items)}
 
     @app.post("/api/rescan")
     async def api_rescan(_: str = Depends(require_admin)) -> dict[str, Any]:

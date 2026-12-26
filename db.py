@@ -109,11 +109,15 @@ class _Connection:
     def _open(path: str) -> sqlite3.Connection:
         db = sqlite3.connect(path, check_same_thread=False)
         db.row_factory = sqlite3.Row
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA synchronous=NORMAL")
-        db.execute("PRAGMA busy_timeout=5000")
-        db.execute("PRAGMA foreign_keys=ON")
-        db.execute("PRAGMA wal_autocheckpoint=0")
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute("PRAGMA busy_timeout=5000")
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA wal_autocheckpoint=0")
+        except sqlite3.Error:
+            db.close()
+            raise
         return db
 
     async def _give_way(self) -> None:
@@ -213,6 +217,7 @@ class Database:
     async def init(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = _Connection(str(self.db_path))
+        self._library_stats, self._library_last_id = None, 0
 
         await self._conn.executescript(
             """
@@ -369,6 +374,7 @@ class Database:
             """
         )
         # Safe in-place migrations for existing databases: columns are only ever added.
+        await self._add_missing_columns("discovery_songs", {"shown_at": "INTEGER NOT NULL DEFAULT 0"})
         added = await self._add_missing_columns(
             "queue_jobs",
             {
@@ -842,6 +848,29 @@ class Database:
         self._library_changed()
         await self.conn.commit()
 
+    async def tracks_named_after_stores(self) -> list[dict[str, Any]]:
+        """Tracks that may have a store for an artist. ``names_a_store`` tells for sure."""
+        return [dict(r) for r in await self.conn.read_aside(
+            "SELECT * FROM tracks WHERE norm_artist IN ('tidal', 'qobuz', 'apple music', 'deezer', 'spotify') ORDER BY archive_msg_id"
+        )]
+
+    async def correct_artists(self, items: list[dict[str, Any]]) -> int:
+        """Give archived tracks their real artist, and an album when they have none. Returns how many there were."""
+        corrected = 0
+        for item in items:
+            artist, album = clean_text(item.get("artist")), clean_text(item.get("album"))
+            if not normalize_artist(artist):
+                continue
+            cur = await self.conn.execute(
+                "UPDATE tracks SET artist=?, norm_artist=?, album=CASE WHEN album='' THEN ? ELSE album END, updated_at=? "
+                "WHERE id=?",
+                (artist, normalize_artist(artist), album, _utc_now(), int(item["id"])),
+            )
+            corrected += cur.rowcount or 0
+        self._library_changed()
+        await self.conn.commit()
+        return corrected
+
     async def forget_tracks(self, archive_msg_ids: list[int]) -> int:
         """Drop tracks whose archive message is gone, so they can be requested again."""
         removed = 0
@@ -1003,6 +1032,11 @@ class Database:
         )
         row = await cur.fetchone()
         return self._format_mapping(row) if row is not None else None
+
+    async def media_mappings_for(self, media_ids: list[str]) -> dict[str, dict[str, Any]]:
+        marks = ",".join("?" for _ in media_ids)
+        rows = await self.conn.fetch(f"SELECT * FROM media_mappings WHERE msg_id>0 AND media_id IN ({marks})", media_ids)
+        return {str(r["media_id"]): self._format_mapping(r) for r in rows}
 
     async def update_media_mapping_msg(
         self, old_msg_id: int, new_msg_id: int, chat_id: int

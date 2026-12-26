@@ -177,6 +177,7 @@ class SongRequest:
     asked_platforms: set[str] = field(default_factory=set)
     failed_platforms: set[str] = field(default_factory=set)  # had the song, but couldn't deliver it
     backup_failed: bool = False  # it couldn't deliver the Apple link either
+    backup_first: bool = False  # its Apple link goes there before anywhere else
     retry_after: float = 0.0
 
     @property
@@ -505,6 +506,10 @@ class BotWorker:
     ALAC_LANES: tuple[str, ...] = ("apple_1", "apple_2", "apple_3", "apple_4", "apple_5")
     ALAC_ALBUM_LANES: tuple[str, ...] = ALAC_LANES[:3]  # an album takes minutes, so two stay free for songs
     BACKUP_LANE: str = "backup"
+    # Songs nobody asked for are spread over all bots, so that none of them gets too many.
+    PICK_LANES: dict[str, tuple[str, ...]] = {
+        "lossless": LOSSLESS_BG_LANES, "alac": ALAC_LANES, "backup": (BACKUP_LANE,),
+    }
     # Searches that take long and find little. Songs nobody asked for go without them.
     SLOW_STEPS: tuple[str, ...] = ("names", "search", "backup", "video")
     # Songs alternate between the two bots in this order.
@@ -676,20 +681,26 @@ class BotWorker:
             self.resolver.tidal_configured() or self.resolver.qobuz_configured()
         )
 
-    def has_spare_capacity(self) -> bool:
-        """Could a song nobody is waiting for be downloaded without getting in anyone's way?"""
-        return (
-            self.running
-            and not self.paused
-            and self._telegram_ready()
-            and self._send_blocked_until <= time.monotonic()
-            and self._bot_full_until <= time.monotonic()
-            and self._lossless_song_capable()
-            and not self._resting("lossless")
-            and self.cooldown_remaining("lossless") <= 0.0
-            and sum(map(self._lane_free, self.LOSSLESS_BG_LANES)) >= 2
-            and not self.is_busy()
-        )
+    def pick_bots(self) -> list[str]:
+        """The bots that are set up to download songs nobody asked for."""
+        ready = {
+            "lossless": self._lossless_song_capable(), "alac": self._alac_available(), "backup": self._backup_available(),
+        }
+        return [bot for bot in self.PICK_LANES if ready[bot]]
+
+    def spare_bots(self) -> list[str]:
+        """Those of them that could take one more without getting in anyone's way."""
+        now = time.monotonic()
+        if not self.running or self.paused or not self._telegram_ready() or self._send_blocked_until > now or self.is_busy():
+            return []
+        spare = []
+        for bot in self.pick_bots():
+            lanes = self.PICK_LANES[bot]
+            if self._resting(bot) or self.cooldown_remaining(bot) > 0.0 or bot == "lossless" and self._bot_full_until > now:
+                continue
+            if sum(map(self._lane_free, lanes)) >= min(2, len(lanes)):
+                spare.append(bot)
+        return spare
 
     # ── Lanes ─────────────────────────────────────────────────────────────────
 
@@ -725,6 +736,13 @@ class BotWorker:
         ):
             return self.BACKUP_LANE
         return None
+
+    def _lane_for_pick(self, job: dict[str, Any]) -> str | None:
+        """The lane of the bot that a song nobody asked for was meant for."""
+        bot = str(job.get("store") or "")
+        if not _unrequested(job) or bot not in self.pick_bots() or self.cooldown_remaining(bot) > 0.0:
+            return None
+        return self._first_free(self.PICK_LANES[bot])
 
     def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -871,7 +889,7 @@ class BotWorker:
             return False
         kind = str(job["kind"])
         if kind == "song":
-            lane = song_lane
+            lane = self._lane_for_pick(job) or song_lane
         elif kind in ("apple_url", "alac_album"):
             lane = alac_lane
         elif kind == "album" and alac_album_lane is not None and (job["store"] == "apple" or lossless_lane is None):
@@ -1266,7 +1284,10 @@ class BotWorker:
                 lane = "lossless_1"
         elif lane.startswith("lossless") and self._resting("lossless") and not self._resting("alac"):
             lane = "apple_1"
-        if lane == self.BACKUP_LANE and not cjk:
+        if lane == self.BACKUP_LANE and _unrequested(job):
+            song.backup_first = True
+            order = ("apple", "tidal", "qobuz")
+        elif lane == self.BACKUP_LANE and not cjk:
             order = ("backup", "tidal", "qobuz", "apple", "names", "search", "video")
         elif lane.startswith("apple") and not cjk:
             order = ("apple", "tidal", "qobuz", "names", "search", "backup", "video")
@@ -1322,7 +1343,7 @@ class BotWorker:
     async def _try_catalog(self, song: SongRequest, platform: str) -> bool:
         """Find the song in one catalog and have the matching bot download that exact link."""
         label = {"tidal": "Tidal", "qobuz": "Qobuz", "apple": "Apple Music"}[platform]
-        if not self._store_usable(platform):
+        if not self._store_usable(platform) and not (platform == "apple" and song.backup_first):
             return False
         song.asked_platforms.add(platform)
         resolve = getattr(self.resolver, "resolve_itunes" if platform == "apple" else f"resolve_{platform}")
@@ -1389,6 +1410,9 @@ class BotWorker:
     async def _download_song(self, song: SongRequest, platform: str, hit: ResolvedTrack) -> bool:
         if await self._handled_elsewhere(song, hit):
             return True
+        if platform == "apple" and song.backup_first and self._backup_ready():
+            if await self._send_to_backup(song, hit.url):
+                return True
         bot = self._bot_name(platform)
         ok, reason, _ = await self._download(platform, hit.url, hit.title or song.title, song.context)
         if ok:
@@ -1416,11 +1440,14 @@ class BotWorker:
         untried = any(p not in song.asked_platforms and self._store_usable(p) for p in ("tidal", "qobuz"))
         if untried and self._backup_links:
             return False
+        return await self._send_to_backup(song, url)
+
+    async def _send_to_backup(self, song: SongRequest, url: str) -> bool:
         self._set_stage("bots")
         bot = self.config_mgr.config.bot_backup
         ok, reason = await self._ask_backup(url, song.context)
         if ok:
-            self.logs.info("worker", f"Job #{song.id}: {bot} delivered the link instead: {url}")
+            self.logs.info("worker", f"Job #{song.id}: {bot} delivered {url}")
             await self._deliver(song.job, bot)
             return True
         song.backup_failed = True

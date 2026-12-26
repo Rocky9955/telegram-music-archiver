@@ -19,12 +19,15 @@ from telethon.errors import (
 from telethon.sessions import StringSession
 from telethon.tl.types import Channel, Chat, User
 
+from artist_repair import ArtistRepair
+from backup import Backup
 from bot_worker import BotWorker
 from config import ConfigManager
 from db import Database
 from discovery import Discovery
 from health import HealthMonitor
 from harvester import ArchiveEventBus, Harvester, LogBuffer
+from picks import Picks
 from qobuz_auth import QobuzClient
 from spotify_auth import SpotifyAuthManager
 from url_resolver import TrackUrlResolver
@@ -38,7 +41,7 @@ LIMITS = {
     "download_timeout": (30, 900),
     "album_idle_timeout": (5, 300),
     "max_flood_wait": (0, 86400),
-    "discovery_per_hour": (1, 240),
+    "discovery_per_hour": (1, 360),
 }
 
 
@@ -75,6 +78,13 @@ class ArchiverRuntime:
         )
         self.discovery = Discovery(
             self.config_mgr, self.db, self.worker, self.resolver, self.logs, self.wake_event
+        )
+        self.picks = Picks(self.config_mgr, self.db, self.resolver, self.logs)
+        self.artists = ArtistRepair(self.db, self.harvester, self.logs)
+        self.backup = Backup(
+            self.config_mgr, self.db, self.logs,
+            get_client=lambda: self.client if self.telegram_connected() else None,
+            replace_database=self.replace_database,
         )
         self.client: TelegramClient | None = None
         self.account_info: dict[str, Any] = {}
@@ -120,10 +130,64 @@ class ArchiverRuntime:
 
         self.worker.start()
         self.discovery.start()
+        self.picks.start()
+        self.backup.start()
+        self.artists.start()
         self.logs.info("system", "Telegram Music Archiver ready.")
+
+    async def _stop_scan(self) -> None:
+        if self._scan_task is not None and not self._scan_task.done():
+            self._scan_task.cancel()
+            await asyncio.gather(self._scan_task, return_exceptions=True)
+        self._scan_task = None
+
+    async def replace_database(self, new: Path) -> None:
+        """Go on with another database. The one used so far stays next to it as archiver.before-restore.db."""
+        path = self.config_mgr.db_path
+        kept = path.with_name("archiver.before-restore.db")
+
+        def move(source: Path, target: Path) -> None:
+            for end in ("-wal", "-shm", ""):
+                Path(f"{target}{end}").unlink(missing_ok=True)
+                if Path(f"{source}{end}").exists():
+                    Path(f"{source}{end}").replace(f"{target}{end}")
+
+        await self._stop_scan()
+        await self.artists.stop()
+        await self.picks.stop()
+        await self.discovery.stop()
+        await self.worker.stop()
+        await self.harvester.stop_background()
+        self.harvester.detach()
+        await self.db.close()
+        try:
+            move(path, kept)
+            move(new, path)
+            await self.db.init()
+        except Exception:
+            await self.db.close()
+            move(kept, path)
+            await self.db.init()
+            raise
+        finally:
+            if self.client is not None:
+                await self.harvester.attach(self.client)
+                try:
+                    added = await self.harvester.index_new()
+                    self.logs.info("backup", f"Added {added} songs that are newer than the database.")
+                except Exception as exc:
+                    self.logs.error("backup", f"Scan Maestro again, the newest songs couldn't be read: {exc!r}")
+                self.harvester.start_background()
+            self.worker.start()
+            self.discovery.start()
+            self.picks.start()
+            self.artists.start()
 
     async def shutdown(self) -> None:
         self._stopping = True
+        await self.backup.stop()
+        await self.picks.stop()
+        await self.artists.stop()
         if self._monitor_task is not None:
             self._monitor_task.cancel()
             try:
@@ -132,14 +196,7 @@ class ArchiverRuntime:
                 pass
             self._monitor_task = None
 
-        if self._scan_task is not None and not self._scan_task.done():
-            self._scan_task.cancel()
-            try:
-                await self._scan_task
-            except asyncio.CancelledError:
-                pass
-            self._scan_task = None
-
+        await self._stop_scan()
         await self.discovery.stop()
         await self.worker.stop()
         await self.harvester.stop_background()
