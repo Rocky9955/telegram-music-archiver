@@ -344,7 +344,7 @@ async def test_four_lane_donor_dm_concurrency_and_group1_passive_harvesting(tmp_
         )
         wake.set()
         for _ in range(80):
-            if "lossless_5" in worker.active_lanes_summary():
+            if "lossless_5" in worker.active_lanes_summary() and client.max_in_flight >= 10:
                 break
             await asyncio.sleep(0.02)
         assert "lossless_5" in worker.active_lanes_summary()
