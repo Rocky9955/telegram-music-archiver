@@ -164,10 +164,16 @@ button:disabled{opacity:.5;cursor:default}
   <details><summary><h2>Picked for you</h2><span class="end small dim row"><i class="dot off" data-dot="picks"></i><span id="s-picks"></span></span></summary><div>
     <p class="dim small">Finds songs similar to those you play and saves them before you ask. Songs you ask for always go first. Your user name on listenbrainz.org is enough, no password or token.</p>
     <label class="check"><input type="checkbox" id="p-on">Run every night from 12 am to 8 am (India time)</label>
-    <div class="two"><div><label for="p-user">ListenBrainz user name</label><input id="p-user" autocomplete="off" autocapitalize="off" spellcheck="false"></div><div><label for="p-rate">Songs per hour, at most</label><input id="p-rate" type="number" min="1" max="240"></div></div>
+    <div class="two"><div><label for="p-user">ListenBrainz user name</label><input id="p-user" autocomplete="off" autocapitalize="off" spellcheck="false"></div><div><label for="p-rate">Songs per hour, at most</label><input id="p-rate" type="number" min="1" max="360"></div></div>
     <div class="row wrap"><button class="main" data-save>Save</button><button data-picks></button></div>
     <p class="dim small">You can start and stop it at any time. A start lasts until 8 am, a stop until 12 am.</p>
     <div id="picks"></div>
+  </div></details>
+
+  <details id="backup-box"><summary><h2>Backup</h2><span class="end small dim row"><i class="dot off" data-dot="backup"></i><span id="s-backup"></span></span></summary><div>
+    <p class="dim small">Every morning a copy of what Maestro knows about your songs goes to your Saved Messages in Telegram. The last 7 days are kept. Your logins and keys are not in it.</p>
+    <div id="backups"></div>
+    <div class="row wrap"><button class="main" id="backup-now">Back up now</button><span class="small dim" id="backup-note"></span></div>
   </div></details>
 
   <details><summary><h2>Server</h2><span class="end small dim row"><i class="dot off" data-dot="server"></i><span id="s-server"></span></span></summary><div>
@@ -322,7 +328,7 @@ async function refresh(all = false) {
   if (view === 'home' && !typing()) drawItems();  // a running song's step comes with the status
   if (view === 'home' && loadLibrary.total !== s.library.total && Date.now() - loadLibrary.at > 15000) loadLibrary();
   drawPicks();
-  if (view === 'set') drawServer();
+  if (view === 'set') { drawServer(); drawBackup(); }
 }
 $('notes').onclick = e => {
   const what = e.target.dataset.note;
@@ -634,6 +640,7 @@ async function loadSettings() {
     light('qobuz', c.qobuz_configured, c.qobuz_configured ? 'Connected' : 'Not connected');
     light('spotify', c.spotify_configured, c.spotify_configured ? 'Connected' : 'Not connected');
     drawServer();
+    loadBackups().catch(() => {});
     if (s.telegram_connected && !chats.length) loadChats();
   });
 }
@@ -780,9 +787,9 @@ function drawPicks() {
     b.dataset.picks = on ? 'stop' : 'start';
   }
   paint($('picks'), p.new == null ? '' : [
-    ['Saved for you', p.saved], ['Played since', p.played], ['Still on the list', p.new],
+    ["In today's playlist", status.picks?.songs || null], ['Saved for you', p.saved], ['Played since', p.played], ['Still on the list', p.new],
     ['Already in Maestro', p.have], ['Not available', p.missing],
-  ].map(([k, v]) => `<div class="kv"><span class="dim">${k}</span><span>${num(v)}</span></div>`).join(''));
+  ].filter(([, v]) => v != null).map(([k, v]) => `<div class="kv"><span class="dim">${k}</span><span>${num(v)}</span></div>`).join(''));
 }
 for (const b of document.querySelectorAll('[data-picks]')) b.onclick = () => act(b, async () => {
   const what = b.dataset.picks;
@@ -790,6 +797,32 @@ for (const b of document.querySelectorAll('[data-picks]')) b.onclick = () => act
   await refresh();  // a newer answer, so one that was already on its way can't undo it
   say(what === 'start' ? 'Running until 8 am' : 'Stopped');
 });
+/* ── Backup ── */
+let backups = null;
+const dayText = day => new Date(day + 'T12:00').toLocaleDateString([], { day: 'numeric', month: 'long', year: 'numeric' });
+function drawBackup() {
+  const b = status?.backup;
+  if (!b) return;
+  const doing = { saving: 'Saving', restoring: 'Restoring' }[b.state], last = backups?.[0];
+  light('backup', !b.problem, b.problem ? 'Needs attention' : doing || (last ? dayText(last.day) : 'Every morning'));
+  $('backup-note').textContent = b.problem || (doing ? doing + ', this can take a minute' : backups && !last ? 'No backup yet' : '');
+  $('backup-now').disabled = Boolean(b.state);
+  paint($('backups'), (backups || []).map(i => `<div class="row kv"><div class="grow"><div>${dayText(i.day)}</div><div class="small dim">${plural(i.songs, 'song')}, ${(i.size / 1e6).toFixed(1)} MB</div></div><button data-restore="${i.id}"${b.state ? ' disabled' : ''}>Restore</button></div>`).join(''));
+}
+async function loadBackups() { backups = (await api('/api/backup')).items; drawBackup(); }
+async function followBackup() {
+  do { await new Promise(done => setTimeout(done, 2000)); await refresh(); } while (status?.backup?.state);
+  await loadBackups();
+  if (status?.backup?.problem) throw new Error(status.backup.problem);
+}
+$('backup-box').ontoggle = () => $('backup-box').open && loadBackups().catch(e => say(e.message));
+$('backup-now').onclick = () => act($('backup-now'), async () => { await api('/api/backup/save', {}); await followBackup(); say('Backup saved'); });
+$('backups').onclick = ev => {
+  const b = ev.target.closest('[data-restore]'), item = b && backups.find(i => String(i.id) === b.dataset.restore);
+  if (!item || !confirm(`Go back to the backup of ${dayText(item.day)}? Songs that are waiting are dropped. Songs saved since then stay in Maestro and are read in again.`)) return;
+  act(b, async () => { await api('/api/backup/restore', { id: item.id }); await followBackup(); say('Backup restored'); });
+};
+
 function drawServer() {
   if (!status) return;
   const h = status.health || {}, c = status.counters || {}, scan = status.scan || {};
