@@ -29,7 +29,7 @@ _Avoid_: Random downloader, recommendations
 A song Discovery chose. It becomes an ordinary request as soon as someone asks for it.
 
 **Picked Album**:
-An album Discovery chose, by an artist the owner plays or a similar one. Songs it lacks become Picked Songs that don't wait for the night.
+An album Discovery chose, by an artist the owner plays or a similar one. Songs it lacks become Picked Songs, which go before the others at night.
 
 **Daily Picks**:
 The songs BitChord shows as today's "Picked for you" playlist: Picked Songs that are Archived and were never played.

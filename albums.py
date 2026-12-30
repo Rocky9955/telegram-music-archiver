@@ -3,7 +3,7 @@
 The artists are those the owner plays, the most played first, and then those of the songs Discovery has saved.
 A visit to an artist puts a few albums on the list, so that nobody with a hundred of them fills it alone. An
 album we have most of isn't fetched: the bot would send everything again, and there are only so many albums a
-day. The songs it lacks are fetched one by one instead, right away.
+day. The songs it lacks go to the single songs of the night instead, and are the first of them.
 """
 from __future__ import annotations
 

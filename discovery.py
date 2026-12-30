@@ -5,8 +5,8 @@ it, and the same kind of list BitChord's autoplay uses. Songs that turn up in ma
 first. When the history has been used up, the songs found so far lead to further ones, so the list never
 ends. Nothing here is ever waited for, so every other request goes ahead of it.
 
-Single songs are fetched at night, whole albums (see albums.py) all day long. Songs that an album lacks don't
-wait for the night. The owner can start and stop it
+Single songs are fetched at night, whole albums (see albums.py) all day long. Songs that an album lacks go
+first at night. The owner can start and stop it
 at any time: a stop is for everything and lasts until midnight, when the schedule takes over again. Single songs
 can be had by day too, by hand; that lasts until the next morning.
 """
@@ -82,7 +82,6 @@ class Discovery:
         self._next_radio = 0.0
         self._radio_failures = 0
         self._next_song: dict[str, float] = {}  # bot -> when its next turn is
-        self._stood_in = ""  # the last bot that stood in for the backup bot
         self._next_count = 0.0
         self._state = "reading"
         self._problem = ""
@@ -199,7 +198,7 @@ class Discovery:
     async def rest(self) -> None:
         """While it is off: finish what is being downloaded, and keep an eye on what the owner plays."""
         await self._settle()
-        await self._take_back_songs(all_songs=True)
+        await self._take_back_songs()
         await self.albums.take_back()
         now = time.monotonic()
         if now >= self._next_history and self.config_mgr.config.discovery_enabled:
@@ -207,12 +206,12 @@ class Discovery:
         if now >= self._next_count:
             await self._count()
 
-    async def _take_back_songs(self, all_songs: bool = False) -> None:
-        """Songs no bot has started on yet go back on the list, but those an album lacks only with ``all_songs``."""
+    async def _take_back_songs(self) -> None:
+        """Songs no bot has started on yet go back on the list."""
         cur = await self.db.conn.execute(
             "SELECT s.key, s.job_id FROM discovery_songs s JOIN queue_jobs j ON j.id=s.job_id "
-            "WHERE s.state='asked' AND j.status='pending' AND j.priority>=? AND s.soon<=?",
-            (PRIORITY_DISCOVERY, int(all_songs)),
+            "WHERE s.state='asked' AND j.status='pending' AND j.priority>=?",
+            (PRIORITY_DISCOVERY,),
         )
         for song in await cur.fetchall():
             if await self.db.delete_job(song["job_id"]):
@@ -230,17 +229,10 @@ class Discovery:
             await self._count()
         await self.albums.step()
         turns = self._bots_now()
-        backup = "backup" in self.worker.pick_bots() and not self.worker.backup_status()["resting"]
-        if turns == ["backup"] and not backup:
-            turns = []
-        only_soon = not turns
-        if only_soon:
+        if not turns:
             await self._take_back_songs()
             self._state = "albums"
-            cur = await self.db.conn.execute("SELECT 1 FROM discovery_songs WHERE state='new' AND soon=1 LIMIT 1")
-            if await cur.fetchone() is None:
-                return
-            turns = ["soon"]
+            return
         due = [t for t in turns if now >= self._next_song.get(t, 0.0)]
         if not due:
             return
@@ -251,33 +243,20 @@ class Discovery:
             or await self.db.requested_work_due()
             or (await self.db.copy_counts())["pending"] >= self.MAX_COPIES_WAITING
         ):
-            self._state = "albums" if only_soon else "yielding"
+            self._state = "yielding"
             return
         gap = 3600.0 / min(self.MAX_PER_BOT, max(1, self.config_mgr.config.discovery_per_hour) / len(turns))
-        free = [bot for bot in spare if active[bot] < self.MAX_ACTIVE]
-        for turn in due:
+        for bot in due:
             # One that has trouble simply misses its turns. The others don't get more for that.
-            bot = turn
-            if turn == "soon":  # at any hour: from the backup bot, or without it from the other two in turn
-                bot = "backup" if backup else self._stand_in(free)
-            if bot not in free:
+            if bot not in spare or active[bot] >= self.MAX_ACTIVE:
                 continue
-            if not await self._ask_next(bot, only_soon):
-                if only_soon:
-                    return
+            if not await self._ask_next(bot):
                 if not sum(active.values()):
                     self._state = "reading" if await self._next_seed() else "empty"
                 return
             # A turn that came a few seconds late doesn't delay the next one.
-            self._next_song[turn] = max(self._next_song.get(turn, now), now - gap / 4) + gap
-            self._state = "albums" if only_soon else "running"
-
-    def _stand_in(self, free: list[str]) -> str:
-        others = [bot for bot in ("lossless", "alac") if bot in free]
-        if len(others) > 1 and self._stood_in in others:
-            others.remove(self._stood_in)
-        self._stood_in = others[0] if others else self._stood_in
-        return others[0] if others else ""
+            self._next_song[bot] = max(self._next_song.get(bot, now), now - gap / 4) + gap
+            self._state = "running"
 
     # ── Learning what the owner likes ─────────────────────────────────────────
 
@@ -400,15 +379,15 @@ class Discovery:
 
     # ── Downloading ───────────────────────────────────────────────────────────
 
-    async def _ask_next(self, bot: str, only_soon: bool = False) -> bool:
+    async def _ask_next(self, bot: str) -> bool:
         """Have ``bot`` get the most promising song the Archive doesn't have. False when there is none left.
 
-        Those an album lacks go first, and are the only ones with ``only_soon``.
+        Those an album lacks go first.
         """
         while True:
             songs = await self.db.conn.fetch(
                 "SELECT * FROM discovery_songs WHERE state='new' AND soon=1 LIMIT 20"
-            ) or not only_soon and await self.db.conn.fetch(
+            ) or await self.db.conn.fetch(
                 "SELECT * FROM discovery_songs WHERE state='new' ORDER BY distance, votes DESC, heard_at DESC LIMIT 20"
             )
             if not songs:

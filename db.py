@@ -399,7 +399,7 @@ class Database:
             """
         )
         # Safe in-place migrations for existing databases: columns are only ever added.
-        # soon: an album lacks this song, so it isn't left for the night
+        # soon: an album lacks this song, so it goes before the others at night
         if "soon" in await self._add_missing_columns(
             "discovery_songs", {"shown_at": "INTEGER NOT NULL DEFAULT 0", "soon": "INTEGER NOT NULL DEFAULT 0"}
         ):

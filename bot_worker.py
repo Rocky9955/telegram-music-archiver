@@ -1106,7 +1106,7 @@ class BotWorker:
             partial=bool(missing) or unknown_gap,
         )
         if _unrequested(job):
-            # What is missing is fetched one by one.
+            # What is missing gets its turn at night, one by one.
             await self.db.add_discovery_songs([(t.title, t.artist or artists, t.duration) for t in missing])
             await self.db.complete_job(job_id, "done", bot_used=job["bot_used"])
             self.logs.info("worker", f"Job #{job_id} album '{album}': {got} of {expected or '?'} songs via {job['bot_used']}")
