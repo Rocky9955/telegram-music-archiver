@@ -64,12 +64,12 @@ async def start(rig, monkeypatch, listens, per_hour=3600):
         discovery.netutil, "fetch",
         lambda *a: (200, {}, json.dumps({"payload": {"listens": rig.listens}}).encode()) if rig.listens is not None else (404, {}, b""),
     )
-    rig.cfg.update(discovery_enabled=True, discovery_user="someone", discovery_per_hour=per_hour)
+    rig.cfg.update(discovery_enabled=True, discovery_user="someone", discovery_per_hour=per_hour, discovery_albums_per_day=0)
     rig.w.running = True
     rig.w.pick_bots = lambda: ["lossless"]  # test_three_bots.py has the others
     d = Discovery(rig.cfg, rig.db, rig.w, rig.catalog, rig.logs, rig.wake)
     d.RADIO_GAP = d.COUNT_SECONDS = 0.0
-    d._now = lambda: india(1, 2)  # at night
+    d._now = lambda: india(1, 5)  # at night, when every bot gets songs
     return d
 
 
@@ -100,6 +100,31 @@ async def test_runs_every_night_from_midnight_to_eight_in_india(tmp_path: Path, 
         }.items():
             d._now = lambda: india(*when)
             assert d.is_on() == on, when
+
+
+async def test_each_bot_has_its_hours_for_single_songs(tmp_path: Path, monkeypatch):
+    async with Rig(tmp_path, Client(), Taste({})) as rig:
+        d = await start(rig, monkeypatch, [])
+        for hour, bots in {0: ["backup"], 3: ["backup"], 4: ["backup", "lossless", "alac"], 7: ["backup", "lossless", "alac"], 8: [], 20: []}.items():
+            d._now = lambda: india(2, hour)
+            assert d.turns() == bots, hour
+        d.start_now()
+        assert d.turns() == ["backup", "lossless", "alac"]  # the button gets songs from all of them
+        d.stop_now()
+        assert d.turns() == []
+
+
+async def test_songs_left_over_at_eight_wait_for_the_next_night(tmp_path: Path, monkeypatch):
+    taste = Taste({"A": ["Pick"]})
+    async with Rig(tmp_path, Client(deliver(taste)), taste) as rig:
+        d = await start(rig, monkeypatch, [listen("A")])
+        rig.cfg.update(discovery_albums_per_day=1)
+        d.albums.step = nothing
+        await d.step()
+        assert len(await rig.db.list_queue()) == 1
+        d._now = lambda: india(1, 8)
+        await d.step()
+        assert await rig.db.list_queue() == [] and d.status()["state"] == "albums"
 
 
 @pytest.mark.parametrize("nightly", [True, False])
@@ -212,7 +237,7 @@ async def test_songs_in_several_radios_come_first_and_nothing_is_fetched_twice(t
         order = await fetch_all(rig, d)
         assert sorted(order) == ["Common", "Fresh", "Rare"]
         assert (await rig.titles()) == sorted(taste.names)
-        assert {k: v for k, v in d.status().items() if k not in ("ready", "nightly")} == {"state": "empty", "problem": "", "new": 0, "saved": 3, "have": 3, "missing": 0, "played": 0}
+        assert {k: v for k, v in d.status().items() if k not in ("ready", "nightly", "songs", "albums")} == {"state": "empty", "problem": "", "new": 0, "saved": 3, "have": 3, "missing": 0, "played": 0}
         # BitChord finds the song at once, because its YouTube ID is known.
         assert (await rig.db.get_media_mapping("vid-Common"))["msg_id"] > 0
 

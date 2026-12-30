@@ -6,7 +6,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
+from main import build_app
 from parser import is_bot_error_text
 from url_resolver import AlbumTrack
 from test_reliability import ALAC, LOSSLESS, Catalog, Client, Rig, say, track, upload
@@ -190,3 +192,39 @@ async def test_menu_without_lossless_is_cancelled(tmp_path: Path):
         done = await asyncio.wait_for(rig.run_next("apple_1"), 1.5)
         assert (done["status"], done["bot_used"]) == ("done", "@my_lossless_bot")
         assert bots.pressed == ["✖ Cancel"]
+
+
+async def test_switched_off_nothing_goes_there(tmp_path: Path):
+    bots = Bots(["Song", "Live"])
+    apple = {t: track(t, n=i, platform="apple") for i, t in enumerate(["Song", "Live"])}
+    async with Rig(tmp_path, bots.client, Catalog(apple=apple)) as rig:
+        rig.w.running = True
+        assert "backup" in rig.w.pick_bots()
+        rig.w.use_backup(False)
+        assert rig.w.pick_bots() == ["lossless", "alac"] and rig.w.backup_status()["on"] is False
+        await rig.ask("Live", source="webhook")  # played now
+        assert (await rig.run_next("apple_1"))["status"] in ("failed", "pending")  # @my_apple_bot can't, and nobody else has it
+        await rig.db.enqueue_job("song", "Song Artist", "Song", "Artist", dedupe_key="k", source="discovery", store="backup")
+        await rig.run_next("backup")
+        await rig.db.enqueue_job("apple_url", "https://music.apple.com/us/song/x/0", source="web_ui")
+        await rig.run_next("apple_1")
+        assert bots.commands("/song") == [] and bots.commands("/amdl")
+        # Switched on again, it is asked at once, although it had been failing.
+        rig.w._resting_until["backup"] = 1e12
+        assert rig.w.backup_status()["resting"] > 0
+        rig.w.use_backup(True)
+        assert rig.w.backup_status()["resting"] == 0
+        await rig.db.enqueue_job("apple_url", "https://music.apple.com/us/song/x/1", source="web_ui")
+        assert (await rig.run_next("apple_1"))["bot_used"] == "@my_backup_bot"
+
+
+def test_the_switch_on_the_dashboard(tmp_path: Path):
+    with TestClient(build_app(data_dir=tmp_path, start_telegram=False)) as client:
+        assert client.post("/api/bots/backup", json={"on": False}).status_code == 401
+        client.post("/api/auth/setup-password", json={"password": "secret-password"})
+        assert client.get("/api/status").json()["backup_bot"]["on"] is True
+        assert client.post("/api/bots/backup", json={"on": False}).json()["on"] is False
+        client.post("/api/setup/save", json={"discovery_per_hour": 50})  # other settings leave it alone
+        assert client.get("/api/status").json()["backup_bot"]["on"] is False
+    with TestClient(build_app(data_dir=tmp_path, start_telegram=False)) as client:  # and it survives a restart
+        assert client.app.state.runtime.config_mgr.config.use_backup is False

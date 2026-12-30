@@ -11,7 +11,7 @@ import pytest
 import discovery
 from bot_worker import BotWorker
 from song_names import SongName
-from test_discovery import Taste, listen, start
+from test_discovery import Taste, india, listen, start
 from test_backup_bot import ALAC, GROUP, LOSSLESS, Bots
 from test_reliability import Rig, track, upload
 
@@ -43,6 +43,7 @@ class ThreeBots(Bots):
 async def three(rig, monkeypatch, listens, per_hour=360):
     d = await start(rig, monkeypatch, listens, per_hour)
     del rig.w.pick_bots
+    d._now = lambda: india(1, 5)  # when all three get songs
     return d
 
 
@@ -123,6 +124,35 @@ async def test_a_bot_with_trouble_misses_its_turn_and_the_others_get_no_more(tmp
             await d.step()
             clock[0] += 5.0
         assert 9 <= (await stores(rig))["alac"] <= 11
+
+
+@pytest.mark.parametrize("trouble", ["switched off", "down"])
+async def test_nobody_takes_the_backup_bots_turns(tmp_path: Path, monkeypatch, trouble):
+    taste = Everywhere({"A": [f"S{i}" for i in range(400)]})
+    async with Rig(tmp_path, ThreeBots(taste.names).client, taste) as rig:
+        d = await three(rig, monkeypatch, [listen("A")])
+        d.MAX_ACTIVE = d.MAX_ASKED = 10_000
+        clock = [time.monotonic()]
+        monkeypatch.setattr(discovery.time, "monotonic", lambda: clock[0])
+
+        async def five_minutes(hour):
+            before = await stores(rig)
+            d._now = lambda: india(1, hour)
+            for _ in range(61):
+                await d.step()
+                clock[0] += 5.0
+            return {b: (await stores(rig))[b] - before[b] for b in ("backup", "lossless", "alac")}
+
+        got = await five_minutes(2)
+        assert 9 <= got["backup"] <= 11 and got["lossless"] == got["alac"] == 0
+        if trouble == "down":
+            rig.w._resting_until["backup"] = clock[0] + 1e6
+        else:
+            rig.w.use_backup(False)
+        assert max((await five_minutes(2)).values()) == 0  # 12 to 4 am: no links for anybody
+        got = await five_minutes(5)  # 4 to 8 am: two a minute each, and no more than that
+        assert got["backup"] == 0 and 9 <= got["lossless"] <= 11 and 9 <= got["alac"] <= 11
+        assert max((await five_minutes(9)).values()) <= 0  # what no bot had begun goes back on the list
 
 
 async def test_no_more_than_two_songs_wait_at_one_bot(tmp_path: Path, monkeypatch):
