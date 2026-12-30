@@ -416,17 +416,19 @@ def create_app(runtime: Any, lifespan: Any = None) -> FastAPI:
     @app.get("/missing/mappings")
     async def webhook_mappings(
         request: Request, since: str = "", limit: int = 2000
-    ) -> JSONResponse:
+    ) -> Response:
         _require_webhook_auth(request)
         rows = await runtime.db.list_media_mappings(since=since, limit=limit)
+        known = {row["media_id"] for row in rows}
+        links = await runtime.harvester.name_links_for(request.headers.get("User-Agent") or "")
         cfg = runtime.config_mgr.config
-        return JSONResponse(
-            status_code=200,
-            content={
+        return _packed_json(
+            request,
+            {
                 "status": "ok",
                 "chat_id": int(cfg.archive_channel_id or 0),
                 "latest_seq": int(runtime.archive_events.latest_seq),
-                "mappings": rows,
+                "mappings": rows + [link for link in links if link["media_id"] not in known],
             },
         )
 
@@ -725,6 +727,7 @@ def create_app(runtime: Any, lifespan: Any = None) -> FastAPI:
             "counters": counters,
             "scan": runtime.harvester.scan_state,
             "discovery": runtime.discovery.status(),
+            "backup_bot": runtime.worker.backup_status(),
             "backup": runtime.backup.status(),
             "picks": await runtime.picks.status(),
             "config": runtime.config_mgr.public_summary(),
@@ -762,10 +765,15 @@ def create_app(runtime: Any, lifespan: Any = None) -> FastAPI:
         runtime.worker.resume()
         return {"ok": True, "worker_paused": False}
 
+    @app.post("/api/bots/backup")
+    async def api_backup_bot(request: Request, _: str = Depends(require_admin)) -> dict[str, Any]:
+        runtime.worker.use_backup((await _json_body(request)).get("on") is True)
+        return runtime.worker.backup_status()
+
     @app.post("/api/discovery/start")
-    async def api_discovery_start(_: str = Depends(require_admin)) -> dict[str, Any]:
+    async def api_discovery_start(request: Request, _: str = Depends(require_admin)) -> dict[str, Any]:
         try:
-            runtime.discovery.start_now()
+            runtime.discovery.start_now(songs=(await _json_body(request)).get("songs") is True)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return runtime.discovery.status()

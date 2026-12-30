@@ -16,6 +16,7 @@ from config import ConfigManager
 from harvester import LogBuffer
 from parser import (
     artist_credited,
+    names_artist,
     _UNWANTED_ALBUM_WORDS,
     _UNWANTED_CANDIDATE_WORDS,
     _fuzzy_word_coverage,
@@ -247,6 +248,7 @@ class DiscographyAlbum:
     platform: str = "tidal"  # "tidal" | "qobuz" | "apple"
     alt_urls: tuple[str, ...] = ()
     streamable: bool = True
+    page: str = ""  # the artist's ID in that store
 
 
 @dataclass(frozen=True)
@@ -1269,8 +1271,8 @@ class TrackUrlResolver:
                 slug = extract_apple_artist_slug(item.get("artistViewUrl"))
                 if not cand_artist:
                     continue
-                if not artists_match(cand_artist, clean_artist) and not (
-                    slug and artists_match(slug, clean_artist)
+                if not names_artist(cand_artist, clean_artist) and not (
+                    slug and names_artist(slug.replace("-", " "), clean_artist)
                 ):
                     continue
                 col_name = str(item.get("collectionName") or "").strip()
@@ -1296,6 +1298,7 @@ class TrackUrlResolver:
                         version="",
                         platform="apple",
                         streamable=True,
+                        page=str(item.get("artistId") or ""),
                     )
                 )
             return out
@@ -1445,7 +1448,7 @@ class TrackUrlResolver:
         found = _box(await self.qobuz_client.catalog_search(artist_name, kind="artists", limit=10), "artists")
         wanted = normalize_artist(artist_name)
         same = [a for a in found if normalize_artist(str(a.get("name") or "")) == wanted]
-        artist = next(iter(same or [a for a in found if artists_match(str(a.get("name") or ""), artist_name)]), None)
+        artist = next(iter(same or [a for a in found if names_artist(str(a.get("name") or ""), artist_name)]), None)
         items = await self.qobuz_client.get_artist_albums(str(artist["id"])) if artist and artist.get("id") else []
         if not items:
             items = _box(await self.qobuz_client.catalog_search(artist_name, kind="albums", limit=25), "albums")
@@ -1465,7 +1468,7 @@ class TrackUrlResolver:
                 streamable=item.get("streamable") is not False,
             )
             for item in items
-            if item.get("id") and item.get("title") and artists_match(_credit(item) or artist_name, artist_name)
+            if item.get("id") and item.get("title") and names_artist(_credit(item) or artist_name, artist_name)
         ]
 
     async def resolve_tidal_discography(
@@ -1515,7 +1518,11 @@ class TrackUrlResolver:
         if merge_qobuz:
             extras.append(await self._fetch_qobuz_artist_discography(artist_name))
         if merge_apple:
-            extras.append(await self._fetch_itunes_artist_discography(artist_name, storefronts=("US", "JP")))
+            apple = await self._fetch_itunes_artist_discography(artist_name, storefronts=("US", "JP"))
+            # Two artists can have the very same name. The right one has albums that Tidal lists too.
+            on_tidal = {_core(a) for a in raw_albums}
+            pages = {a.page for a in apple if _core(a) in on_tidal}
+            extras.append([a for a in apple if a.page in pages] if pages else apple)
         for albums in extras:
             known = {_core(a) for a in combined_raw if a.streamable}
             combined_raw += [a for a in albums if _core(a) and _core(a) not in known]

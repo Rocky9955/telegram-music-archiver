@@ -5,8 +5,10 @@ it, and the same kind of list BitChord's autoplay uses. Songs that turn up in ma
 first. When the history has been used up, the songs found so far lead to further ones, so the list never
 ends. Nothing here is ever waited for, so every other request goes ahead of it.
 
-It runs by itself every night. The owner can start and stop it at any time: a start lasts until the
-next morning and a stop until the next night, when the schedule takes over again.
+Single songs are fetched at night, whole albums (see albums.py) all day long. Songs that an album lacks don't
+wait for the night. The owner can start and stop it
+at any time: a stop is for everything and lasts until midnight, when the schedule takes over again. Single songs
+can be had by day too, by hand; that lasts until the next morning.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ from collections import Counter
 from typing import Any
 
 import netutil
+from albums import AlbumPicks
 from config import ConfigManager
 from db import PRIORITY_DISCOVERY, Database
 from harvester import LogBuffer
@@ -27,6 +30,9 @@ from url_resolver import SearchUnavailable, TrackUrlResolver
 
 IST = 19800  # India is 5:30 hours ahead of UTC all year
 NIGHT_STARTS, NIGHT_ENDS = 0, 8  # hours in India
+# When each bot gets single songs. The backup bot has no daily limit, so it works longest. Nobody takes its
+# turns while it is switched off or down: hundreds of links a night got the owner limited at another bot.
+SONG_HOURS = {"backup": (0, 8), "lossless": (4, 8), "alac": (4, 8)}
 LISTENS_URL = "https://api.listenbrainz.org/1/user/{user}/listens?count={count}"
 
 
@@ -44,7 +50,7 @@ class Discovery:
     RADIO_GAP = 60.0
     RADIO_RETRY = 60.0  # doubles with every failure in a row
     RADIO_RETRY_MAX = 3600.0
-    LIST_LOW = 300  # look beyond the history when fewer songs than this are left
+    LIST_LOW = 1000  # look beyond the history when fewer songs than this are left
     COUNT_SECONDS = 60.0  # the list gets long, so it isn't counted at every step
     MAX_ACTIVE = 2  # songs one bot is downloading at the same time
     MAX_PER_BOT = 120  # songs an hour
@@ -69,12 +75,14 @@ class Discovery:
         self.resolver = resolver
         self.logs = logs
         self.wake_event = wake_event
+        self.albums = AlbumPicks(config_mgr, db, worker, resolver, logs, wake_event, lambda: self._now())
         self._task: asyncio.Task[None] | None = None
         self._changed = asyncio.Event()
         self._next_history = 0.0
         self._next_radio = 0.0
         self._radio_failures = 0
-        self._next_song: dict[str, float] = {}  # bot -> when it gets another one
+        self._next_song: dict[str, float] = {}  # bot -> when its next turn is
+        self._stood_in = ""  # the last bot that stood in for the backup bot
         self._next_count = 0.0
         self._state = "reading"
         self._problem = ""
@@ -106,20 +114,46 @@ class Discovery:
         today = (now + IST) // 86400 * 86400 - IST + hour * 3600
         return today if today > now else today + 86400
 
+    def _pressed(self) -> str:
+        """The button that was pressed last, "run" or "stop", while it still counts."""
+        cfg = self.config_mgr.config
+        return cfg.discovery_manual if self._now() < cfg.discovery_manual_until else ""
+
     def is_on(self) -> bool:
         cfg = self.config_mgr.config
-        if not cfg.discovery_user:
+        if not cfg.discovery_user or self._pressed() == "stop":
             return False
-        if cfg.discovery_manual and self._now() < cfg.discovery_manual_until:
-            return cfg.discovery_manual == "run"
-        return cfg.discovery_enabled and NIGHT_STARTS <= (self._now() + IST) // 3600 % 24 < NIGHT_ENDS
+        return bool(self.turns()) or cfg.discovery_enabled and self.albums.per_day() > 0
 
-    def start_now(self) -> None:
-        if not self.config_mgr.config.discovery_user:
+    def turns(self) -> list[str]:
+        """The bots that get single songs at this hour."""
+        cfg = self.config_mgr.config
+        if not cfg.discovery_user or self._pressed() == "stop":
+            return []
+        if self._pressed() == "run":
+            return list(SONG_HOURS)
+        hour = (self._now() + IST) // 3600 % 24
+        return [bot for bot, (start, end) in SONG_HOURS.items() if cfg.discovery_enabled and start <= hour < end]
+
+    def _bots_now(self) -> list[str]:
+        """Those of them that are there at all."""
+        there = self.worker.pick_bots()
+        return [bot for bot in self.turns() if bot in there]
+
+    def start_now(self, songs: bool = False) -> None:
+        """After a stop the schedule goes on. With ``songs``, or without a schedule, all bots get single songs at once."""
+        cfg = self.config_mgr.config
+        if not cfg.discovery_user:
             raise ValueError("Enter your ListenBrainz user name in Settings first.")
+        if not songs and self._pressed() == "stop" and cfg.discovery_enabled and self.albums.per_day() > 0:
+            self.config_mgr.update(discovery_manual="", discovery_manual_until=0)
+            self._state = "running" if self.turns() else "albums"
+            self.logs.info("discovery", "Started again by hand.")
+            self._changed.set()
+            return
         self.config_mgr.update(discovery_manual="run", discovery_manual_until=self._next(NIGHT_ENDS))
         self._state = "running"
-        self.logs.info("discovery", "Started by hand; it stops in the morning.")
+        self.logs.info("discovery", "Started by hand; single songs until the morning.")
         self._changed.set()
 
     def stop_now(self) -> None:
@@ -128,13 +162,15 @@ class Discovery:
         self._changed.set()
 
     def status(self) -> dict[str, Any]:
-        """``state`` is off, reading, yielding (others go first), empty or running."""
+        """``state`` is off, reading, yielding (others go first), empty, running or albums (no single songs now)."""
         cfg = self.config_mgr.config
         return {
             "ready": bool(cfg.discovery_user),
             "nightly": cfg.discovery_enabled,
             "state": self._state if self.is_on() else "off",
             "problem": self._problem if cfg.discovery_user else "",
+            "songs": bool(self._bots_now()),
+            "albums": self.albums.status(),
             **self._counts,
         }
 
@@ -163,22 +199,27 @@ class Discovery:
     async def rest(self) -> None:
         """While it is off: finish what is being downloaded, and keep an eye on what the owner plays."""
         await self._settle()
-        cur = await self.db.conn.execute(
-            "SELECT s.key, s.job_id FROM discovery_songs s JOIN queue_jobs j ON j.id=s.job_id "
-            "WHERE s.state='asked' AND j.status='pending' AND j.priority>=?",
-            (PRIORITY_DISCOVERY,),
-        )
-        for song in await cur.fetchall():
-            if await self.db.delete_job(song["job_id"]):
-                await self._mark(song["key"], "new")
+        await self._take_back_songs(all_songs=True)
+        await self.albums.take_back()
         now = time.monotonic()
         if now >= self._next_history and self.config_mgr.config.discovery_enabled:
             await self._read_history()
         if now >= self._next_count:
             await self._count()
 
+    async def _take_back_songs(self, all_songs: bool = False) -> None:
+        """Songs no bot has started on yet go back on the list, but those an album lacks only with ``all_songs``."""
+        cur = await self.db.conn.execute(
+            "SELECT s.key, s.job_id FROM discovery_songs s JOIN queue_jobs j ON j.id=s.job_id "
+            "WHERE s.state='asked' AND j.status='pending' AND j.priority>=? AND s.soon<=?",
+            (PRIORITY_DISCOVERY, int(all_songs)),
+        )
+        for song in await cur.fetchall():
+            if await self.db.delete_job(song["job_id"]):
+                await self._mark(song["key"], "new")
+
     async def step(self) -> None:
-        """One round: note what has arrived, learn more about the owner's taste, ask for one more song."""
+        """One round: note what has arrived, learn more about the owner's taste, ask for an album or a song."""
         active, asked = await self._settle()
         now = time.monotonic()
         if now >= self._next_history:
@@ -187,9 +228,21 @@ class Discovery:
             await self._read_radio()
         if now >= self._next_count:
             await self._count()
-        bots = self.worker.pick_bots()
-        due = [b for b in bots if now >= self._next_song.get(b, 0.0) and active[b] < self.MAX_ACTIVE]
-        if bots and not due:
+        await self.albums.step()
+        turns = self._bots_now()
+        backup = "backup" in self.worker.pick_bots() and not self.worker.backup_status()["resting"]
+        if turns == ["backup"] and not backup:
+            turns = []
+        only_soon = not turns
+        if only_soon:
+            await self._take_back_songs()
+            self._state = "albums"
+            cur = await self.db.conn.execute("SELECT 1 FROM discovery_songs WHERE state='new' AND soon=1 LIMIT 1")
+            if await cur.fetchone() is None:
+                return
+            turns = ["soon"]
+        due = [t for t in turns if now >= self._next_song.get(t, 0.0)]
+        if not due:
             return
         spare = self.worker.spare_bots()
         if (
@@ -198,20 +251,33 @@ class Discovery:
             or await self.db.requested_work_due()
             or (await self.db.copy_counts())["pending"] >= self.MAX_COPIES_WAITING
         ):
-            self._state = "yielding"
+            self._state = "albums" if only_soon else "yielding"
             return
-        # A bot that has trouble simply misses its turns. The others don't get more for that.
-        gap = 3600.0 / min(self.MAX_PER_BOT, max(1, self.config_mgr.config.discovery_per_hour) / len(bots))
-        for bot in due:
-            if bot not in spare:
+        gap = 3600.0 / min(self.MAX_PER_BOT, max(1, self.config_mgr.config.discovery_per_hour) / len(turns))
+        free = [bot for bot in spare if active[bot] < self.MAX_ACTIVE]
+        for turn in due:
+            # One that has trouble simply misses its turns. The others don't get more for that.
+            bot = turn
+            if turn == "soon":  # at any hour: from the backup bot, or without it from the other two in turn
+                bot = "backup" if backup else self._stand_in(free)
+            if bot not in free:
                 continue
-            if not await self._ask_next(bot):
+            if not await self._ask_next(bot, only_soon):
+                if only_soon:
+                    return
                 if not sum(active.values()):
                     self._state = "reading" if await self._next_seed() else "empty"
                 return
             # A turn that came a few seconds late doesn't delay the next one.
-            self._next_song[bot] = max(self._next_song.get(bot, now), now - gap / 4) + gap
-            self._state = "running"
+            self._next_song[turn] = max(self._next_song.get(turn, now), now - gap / 4) + gap
+            self._state = "albums" if only_soon else "running"
+
+    def _stand_in(self, free: list[str]) -> str:
+        others = [bot for bot in ("lossless", "alac") if bot in free]
+        if len(others) > 1 and self._stood_in in others:
+            others.remove(self._stood_in)
+        self._stood_in = others[0] if others else self._stood_in
+        return others[0] if others else ""
 
     # ── Learning what the owner likes ─────────────────────────────────────────
 
@@ -334,10 +400,15 @@ class Discovery:
 
     # ── Downloading ───────────────────────────────────────────────────────────
 
-    async def _ask_next(self, bot: str) -> bool:
-        """Have ``bot`` get the most promising song the Archive doesn't have. False when there is none left."""
+    async def _ask_next(self, bot: str, only_soon: bool = False) -> bool:
+        """Have ``bot`` get the most promising song the Archive doesn't have. False when there is none left.
+
+        Those an album lacks go first, and are the only ones with ``only_soon``.
+        """
         while True:
             songs = await self.db.conn.fetch(
+                "SELECT * FROM discovery_songs WHERE state='new' AND soon=1 LIMIT 20"
+            ) or not only_soon and await self.db.conn.fetch(
                 "SELECT * FROM discovery_songs WHERE state='new' ORDER BY distance, votes DESC, heard_at DESC LIMIT 20"
             )
             if not songs:

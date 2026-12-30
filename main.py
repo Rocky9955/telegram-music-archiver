@@ -42,6 +42,7 @@ LIMITS = {
     "album_idle_timeout": (5, 300),
     "max_flood_wait": (0, 86400),
     "discovery_per_hour": (1, 360),
+    "discovery_albums_per_day": (0, 100),
 }
 
 
@@ -538,6 +539,7 @@ class ArchiverRuntime:
             "discovery_enabled",
             "discovery_user",
             "discovery_per_hour",
+            "discovery_albums_per_day",
         )
         updates = {k: payload[k] for k in allowed if k in payload}
         for key, (low, high) in LIMITS.items():

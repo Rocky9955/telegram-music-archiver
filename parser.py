@@ -74,6 +74,8 @@ _QUALITY_COLON_RE = re.compile(
     r"Quality\s*:\s*(\d+)\s*-?\s*bit\s*[-/\s]+\s*(\d+(?:\.\d+)?)\s*kHz\s+(ALAC|FLAC)\b",
     re.IGNORECASE | re.DOTALL,
 )
+_SEVERAL_QUALITIES_RE = re.compile(r"Quality\s*:\s*([^\n]*\|[^\n]*)", re.IGNORECASE)
+_LISTED_QUALITY_RE = re.compile(r"(\d+)\s*-?\s*bit\s*[-/\s]+\s*(\d+(?:\.\d+)?)\s*kHz\s+(ALAC|FLAC)\b", re.IGNORECASE)
 _QUALITY_FMT_FIRST_RE = re.compile(
     r"\b(FLAC|ALAC)\s+(\d+)\s*-?\s*bit\s*[-/\s]+\s*(\d+(?:\.\d+)?)\s*kHz\b",
     re.IGNORECASE | re.DOTALL,
@@ -595,6 +597,21 @@ def artist_credited(artist_a: str | None, artist_b: str | None) -> bool:
     return bool(_credited_names(artist_a) & _credited_names(artist_b))
 
 
+def names_artist(credit: str | None, artist: str | None) -> bool:
+    """Whether a store's credit is for this very artist: 'The Neighbourhood Watch' isn't The Neighbourhood.
+
+    Accents, 'and' for '&', and a second spelling in brackets make no difference.
+    """
+    def plain(text: str | None) -> str:
+        letters = "".join(c for c in unicodedata.normalize("NFD", nfkc(text)) if unicodedata.category(c) != "Mn")
+        return re.sub(r"\s*(?:&|\+|\band\b)\s*", " & ", letters, flags=re.IGNORECASE)
+
+    def spellings(text: str) -> list[str]:
+        return [text, *re.findall(r"[(\[]([^)\]]+)[)\]]", text)]
+
+    return any(artist_credited(a, b) for a in spellings(plain(credit)) for b in spellings(plain(artist)))
+
+
 @lru_cache(maxsize=4096)
 def _credited_names(credit: str | None) -> frozenset[str]:
     plain = _ANY_BRACKET_RE.sub(" ", nfkc(credit or ""))
@@ -608,6 +625,28 @@ def make_dedupe_key(title: str, artist: str = "", version_tag: str | None = None
     nt = normalize_title(title)
     na = normalize_artist(artist)
     return f"song:{nt}|{na}|{vt}"
+
+
+_BRACKETS_RE = re.compile(r"[(\[{「『【〈《〔][^)\]}」』】〉》〕]*[)\]}」』】〉》〕]")
+_GUESTS_RE = re.compile(r"\b(?:feat|ft|featuring)\b.*", re.DOTALL)
+_MAYBE_SIGN_RE = re.compile(r"\S[^\w\s.·~〜'’‘`´ʼ]\S|_")  # rules most names out at once
+_SIGN_IN_WORD_RE = re.compile(r"(?<=[^\W_])(?:[^\w\s.·~〜'’‘`´ʼ]|_)+(?=[^\W_])")
+
+
+def searched_differently(title: str, artists: str = "") -> bool:
+    """Whether BitChord looks for a song by a word that Telegram doesn't have.
+
+    BitChord leaves signs inside of words out and searches for 'fen' and 'pnk'. To Telegram 'FE!N' is the two
+    words 'fe' and 'n'. Apostrophes are no trouble: both make 'dont' of 'Don't'.
+    """
+    if not _MAYBE_SIGN_RE.search(f"{title} {artists}"):
+        return False
+    plain = _GUESTS_RE.sub("", _BRACKETS_RE.sub(" ", nfkc(title).lower()))
+    for text in (plain, limit_artists_for_query(artists, 1)):
+        letters = "".join(c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c)[0] != "M")
+        if _SIGN_IN_WORD_RE.search(letters):
+            return True
+    return False
 
 
 def make_album_dedupe_key(album: str, artist: str = "") -> str:
@@ -664,11 +703,32 @@ def _parse_clock_duration(text: str) -> int:
     return 0
 
 
+def listed_qualities(caption: str | None) -> list[AudioQuality]:
+    """The qualities in the header of an album or playlist that names several: 'Quality: 24bit-96kHz FLAC | 16bit-…'."""
+    line = _SEVERAL_QUALITIES_RE.search(nfkc(caption))
+    found = _LISTED_QUALITY_RE.findall(line.group(1)) if line else []
+    return [AudioQuality(format=f.lower(), bit_depth=int(b), sample_rate=float(r)) for b, r, f in found]
+
+
+def read_flac_quality(head: bytes) -> tuple[int, float] | None:
+    """Bit depth and sample rate (kHz) as a FLAC file states them in its first 26 bytes."""
+    if len(head) < 26 or head[:4] != b"fLaC" or head[4] & 127:
+        return None
+    numbers = int.from_bytes(head[18:26], "big")  # 20 bits rate, 3 channels, 5 depth, 36 samples
+    rate = numbers >> 44
+    return ((numbers >> 36 & 31) + 1, rate / 1000) if rate else None
+
+
 def parse_caption_quality(caption: str | None) -> AudioQuality | None:
     """Extract lossless format, bit depth, and sample rate (kHz) from NFKC-normalized caption."""
     if not caption:
         return None
     text = nfkc(caption)
+
+    # 0. Several qualities, and nobody says which song has which: promise no more than the least of them.
+    several = listed_qualities(text)
+    if several and all(q.format == "flac" for q in several):
+        return min(several, key=lambda q: (q.bit_depth, q.sample_rate))
 
     # 1. The Apple Music bot / the lossless bot format: "Quality: 24bit-96kHz ALAC"
     m = _QUALITY_COLON_RE.search(text)
@@ -1457,7 +1517,8 @@ def _normalize_album_compare(text: str | None, strip_editions: bool = False) -> 
         s = _ALBUM_EDITION_BRACKET_RE.sub(" ", s)
         s = re.sub(r"\s*[-–—]\s*(?:single|ep)\s*$", "", s, flags=re.IGNORECASE)
     s = s.replace("&", " and ")
-    return _strip_punctuation_keep_scripts(s)
+    # Some titles are nothing but a sign: '+', '÷' and '=' are three albums.
+    return _strip_punctuation_keep_scripts(s) or " ".join(s.split())
 
 
 @lru_cache(maxsize=16384)

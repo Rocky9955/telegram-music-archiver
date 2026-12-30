@@ -170,6 +170,14 @@ def _unrequested(job: dict[str, Any]) -> bool:
     return _priority(job) >= PRIORITY_DISCOVERY
 
 
+INDIA = 19800  # seconds ahead of UTC
+_DAILY_LIMIT_RE = re.compile(
+    r"\b(?:daily|per day|a day|today|tomorrow|24 ?h(?:ours?|rs?)?)\b.*\b(?:limit|quota)\b"
+    r"|\b(?:limit|quota)\b.*\b(?:daily|per day|a day|today|tomorrow|24 ?h(?:ours?|rs?)?)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
 @dataclass
 class SongRequest:
     """One song being looked for, with everything learned about it so far."""
@@ -499,6 +507,7 @@ class BotWorker:
     CANCEL_REPLY_SECONDS: float = 5.0
     MAX_STUCK_RETRIES: int = 2
     GAVE_UP: str = "timeout: the bot left this song unanswered"
+    ALBUM_LIMIT: str = "the bot's limit for albums is reached for today"
     # Both bots confirm a command within a second or two. One that says nothing at all is offline.
     REACTION_SECONDS: float = 45.0
     NO_REACTION: str = "timeout: the bot isn't answering"
@@ -510,6 +519,9 @@ class BotWorker:
     MAX_PLAYLISTS: int = 2  # whole playlists at a time; each keeps a lane busy for minutes
     PLAYLIST_SECONDS_PER_SONG: float = 10.0  # the bot uploads nothing until it has every song
     PLAYLIST_IDLE_TIMEOUT: float = 120.0
+    LARGE_ALBUM: int = 25
+    ALBUM_SECONDS_PER_SONG: float = 5.0
+    LONG_WAIT_SECONDS: int = 900  # a bot that names a longer wait has reached a limit for the day
     MIN_TRUST_SCORE: float = 83.0
     MIN_ALBUM_SEARCH_SCORE: float = 80.0
 
@@ -549,6 +561,8 @@ class BotWorker:
 
         self._task: asyncio.Task[None] | None = None
         self._queue_watch: asyncio.Task[None] | None = None
+        self._expected: dict[str, list[dict[str, Any]]] = {}  # link of an album being fetched -> its songs
+        self._album_limit_until: dict[str, float] = {}  # bot -> when it downloads albums again
         self._waiting_rips: dict[PendingInteraction, tuple[float, bool]] = {}  # command -> when sent, for one song
         self._bot_full_until: float = 0.0
         self._queued_tasks: dict[str, tuple[float, bool]] = {}  # task -> first seen queued, overtaken
@@ -679,8 +693,28 @@ class BotWorker:
     def backup_cooldown_remaining(self) -> float:
         return self.cooldown_remaining("backup")
 
-    def _backup_available(self) -> bool:
+    def _backup_set_up(self) -> bool:
         return self.config_mgr.config.download_group_2_id is not None and self._bot_id("backup") is not None
+
+    def _backup_available(self) -> bool:
+        return self.config_mgr.config.use_backup and self._backup_set_up()
+
+    def use_backup(self, on: bool) -> None:
+        """The switch on the dashboard. Off, no song goes there, whoever asks for it; the other bots go on."""
+        self.config_mgr.update(use_backup=on)
+        if on:  # it gets a new chance at once
+            self._resting_until.pop("backup", None)
+            self._recent_results.pop("backup", None)
+        self.logs.info("worker", f"{self.config_mgr.config.bot_backup} is {'used again' if on else 'left out from now on'}.")
+        self.wake_event.set()
+
+    def backup_status(self) -> dict[str, Any]:
+        return {
+            "name": self.config_mgr.config.bot_backup,
+            "set_up": self._backup_set_up(),
+            "on": self.config_mgr.config.use_backup,
+            "resting": round(max(0.0, self._resting_until.get("backup", 0.0) - time.monotonic())),
+        }
 
     def _alac_available(self) -> bool:
         return self._bot_id("alac") is not None
@@ -1071,6 +1105,12 @@ class BotWorker:
             bot_used=job["bot_used"],
             partial=bool(missing) or unknown_gap,
         )
+        if _unrequested(job):
+            # What is missing is fetched one by one.
+            await self.db.add_discovery_songs([(t.title, t.artist or artists, t.duration) for t in missing])
+            await self.db.complete_job(job_id, "done", bot_used=job["bot_used"])
+            self.logs.info("worker", f"Job #{job_id} album '{album}': {got} of {expected or '?'} songs via {job['bot_used']}")
+            return
         if unknown_gap:
             error = f"only {got} of {expected} songs arrived, and the track list couldn't be read"
             await self.db.complete_job(job_id, "failed", bot_used=job["bot_used"], error=error)
@@ -1712,7 +1752,11 @@ class BotWorker:
         album = str(job.get("album") or job.get("title") or job["query"]).strip()
         artists = str(job.get("artists") or "")
         cfg = self.config_mgr.config
-        known = json.loads(job.get("detail") or "{}").get("known")
+        detail = json.loads(job.get("detail") or "{}")
+        if detail.get("links") and _unrequested(job):
+            await self._fetch_picked_album(job, album, detail)
+            return
+        known = detail.get("known")
         size = {}
         if known:
             self.resolver.remember_release(album, artists, known)
@@ -1818,6 +1862,30 @@ class BotWorker:
         pause = getattr(self.resolver, "pause_remaining", lambda: 0.0)()
         await self._fail(job, errors or ["album not found"], max(retry_after, pause))
 
+    async def _fetch_picked_album(self, job: dict[str, Any], album: str, detail: dict[str, Any]) -> None:
+        """An album nobody asked for: only the bot it was meant for gets it, and only by the links already found."""
+        errors: list[str] = []
+        retry_after, bot = 0.0, ""
+        for link in detail["links"]:
+            platform, url, count = str(link["platform"]), str(link["url"]), int(link.get("track_count") or 0)
+            bot = self._bot_name(platform)
+            if not errors:  # the songs are those of the first link
+                self._expected[url] = detail.get("songs") or []
+            try:
+                ok, reason, got = await self._download(platform, url, album, expected_count=count)
+            finally:
+                self._expected.pop(url, None)
+            if ok:
+                await self._deliver(
+                    job, bot, {"platform": platform, "url": url, "album": album, "got": got, "expected": count}
+                )
+                return
+            errors.append(f"{bot}: {reason}")
+            retry_after = max(retry_after, self._retry_delay(platform, reason))
+            if retry_after or reason == self.ALBUM_LIMIT:
+                break  # it isn't about this link
+        await self._fail(job, errors, retry_after, bot)
+
     # ── Talking to the bots ───────────────────────────────────────────────────
 
     def _bot_name(self, platform: str) -> str:
@@ -1830,6 +1898,20 @@ class BotWorker:
             wait = self._trip_cooldown(kind, self._parse_rate_limit_reason(reason))
             self.logs.warn("worker", f"{kind} bot hit its rate limit; cooling down for {wait:.0f}s")
         return reason
+
+    def _album_limit_named(self, kind: str, reason: str) -> bool:
+        """The bot downloads no more albums today. Single songs aren't affected, so it isn't given a rest."""
+        named = parse_rate_limit_seconds(reason)
+        wait = self._parse_rate_limit_reason(reason) if reason.startswith("rate_limit:") else named or 0
+        if wait <= self.LONG_WAIT_SECONDS and not _DAILY_LIMIT_RE.search(reason):
+            return False
+        until_midnight = 86400 - (time.time() + INDIA) % 86400  # when both bots start counting again
+        self._album_limit_until[kind] = time.time() + min(until_midnight, wait if wait > self.LONG_WAIT_SECONDS else 86400)
+        self.logs.warn("worker", f"The {kind} bot has reached its limit for albums today.")
+        return True
+
+    def album_limit_reached(self, kind: str) -> bool:
+        return time.time() < self._album_limit_until.get(kind, 0.0)
 
     @staticmethod
     def _was_busy(reason: str) -> bool:
@@ -1906,6 +1988,8 @@ class BotWorker:
                     stuck_retries += 1
                     self.logs.info("worker", f"Asking the lossless bot again after its task got stuck: {url}")
                     continue
+            if is_album and self._album_limit_named(kind, reason):
+                return False, self.ALBUM_LIMIT, got
             if not is_concurrency_limit_text(reason):
                 self._note_result(kind, reason or "failed")
                 return False, self._note_limit(kind, reason), got
@@ -1929,9 +2013,13 @@ class BotWorker:
             # Songs the bot can't find never arrive, so its "Finished" ends the wait and not a count.
             timeout += self.PLAYLIST_SECONDS_PER_SONG * expected_count
             idle, expected_count = self.PLAYLIST_IDLE_TIMEOUT, 0
+        elif is_album and expected_count > self.LARGE_ALBUM:
+            timeout += self.ALBUM_SECONDS_PER_SONG * expected_count  # until the first of its songs arrives
         async with self._command(
             bot_id, bot_id, command, expected_title=expected_title, expected_item_id=extract_url_item_id(url)
         ) as inter:
+            if url in self._expected:
+                self.harvester.expect_songs(bot_id, inter.root_msg_id, self._expected[url])
             if bot_id == self._bot_id("lossless"):
                 self._waiting_rips[inter] = (time.monotonic(), not is_album)
             reaction = asyncio.create_task(self._expect_reaction(inter, bot_id))
@@ -1948,6 +2036,9 @@ class BotWorker:
             if inter.audio_msgs:
                 self._last_answered = max(self._last_answered, sent)
             if not ok:
+                said = extract_message_text(inter.latest_msg) if inter.latest_msg is not None else ""
+                if is_album and _DAILY_LIMIT_RE.search(said):
+                    return False, said[:200]
                 return False, self._extract_rate_limit_reason(inter.latest_msg, fallback_text=err) or err
             return await self._judge_uploads(inter)
 

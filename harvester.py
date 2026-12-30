@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import re
 import time
 from collections import OrderedDict, deque
@@ -12,11 +14,14 @@ from telethon import events
 from telethon.errors import ChatForwardsRestrictedError, FloodWaitError
 from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeFilename
 
+import netutil
 from config import ConfigManager, bot_username_key
 from db import PRIORITY_PASSIVE, Database, job_priority
 from parser import (
     evaluate_bot_audio,
     extract_version_tag,
+    has_foreign_script,
+    listed_qualities,
     ParsedRequest,
     make_album_dedupe_key,
     make_dedupe_key,
@@ -25,6 +30,9 @@ from parser import (
     normalize_artist,
     normalize_title,
     parse_request_text,
+    read_flac_quality,
+    same_length,
+    searched_differently,
     title_names,
     tracks_match_for_dedupe,
 )
@@ -247,14 +255,21 @@ def _is_album_header_text(text: str) -> bool:
     return "quality:" in low or "bitrate" in low
 
 
-def _build_batch_track_caption(header_caption: str, track_title: str) -> str:
-    """Build a concise per-track caption from an album header (omitting album-wide track count/size)."""
+def _build_batch_track_caption(header_caption: str, track_title: str, quality: str = "") -> str:
+    """Build a concise per-track caption from an album header (omitting what is about all its songs).
+
+    ``quality`` is the song's own, for a header that lists several.
+    """
     lines: list[str] = []
     inserted_track = False
     for raw in (header_caption or "").splitlines():
         low = nfkc(raw).strip().lower()
-        if low.startswith("total tracks:") or low.startswith("file size:"):
+        if low.startswith("note:"):
+            break  # which songs of a playlist the bot couldn't get
+        if low.startswith(("total tracks:", "file size:", "playlist:")):
             continue
+        if quality and low.startswith("quality:"):
+            raw = f"Quality: {quality}"
         lines.append(raw)
         if not inserted_track and low.startswith("album:") and track_title:
             lines.append(f"Track: {track_title}")
@@ -262,6 +277,48 @@ def _build_batch_track_caption(header_caption: str, track_title: str) -> str:
     if not inserted_track and track_title:
         lines.insert(0, f"Track: {track_title}")
     return "\n".join(lines).strip()
+
+
+_FILE_NUMBER_RE = re.compile(r"(\d{1,3})(?:\. |_)")  # '032. Song.flac' or '032_Song_Live.flac'
+
+
+def _letters(title: str) -> str:
+    return re.sub(r"[\W_]+", "", nfkc(title).lower())
+
+
+def asked_song(track: Any, songs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The song of an album that this file is. The bot numbers its files in the album's order.
+
+    A store may give the title in its own country's language, so the names needn't agree. But a file
+    that says it is another version is left alone.
+    """
+    number = _FILE_NUMBER_RE.match(track.file_name or "")
+    at = int(number.group(1)) if number else 0
+    if not 0 < at <= len(songs):
+        return None
+    song = songs[at - 1]
+    title = str(song["title"])
+    if not same_length(int(song["duration"] or 0), int(track.duration or 0)):
+        return None
+    if extract_version_tag(title) != track.version_tag:
+        return None
+    plain = _letters(track.title)
+    if (
+        title_names(title).isdisjoint(title_names(track.title))
+        and not is_translated(track.title, title)
+        and not (plain and _letters(title).startswith(plain))
+    ):
+        return None
+    return song
+
+
+def is_translated(stored: str, asked: str) -> bool:
+    """'孤独のメッセージ' for 'Message In A Bottle'."""
+    return (
+        has_foreign_script(stored)
+        and not has_foreign_script(asked)
+        and title_names(stored).isdisjoint(title_names(asked))
+    )
 
 
 class Harvester:
@@ -275,8 +332,16 @@ class Harvester:
 
     COPY_BATCH_MAX = 10
     COPY_RETRY_DELAYS = (5.0, 15.0, 60.0, 300.0, 900.0, 1800.0)
+    HEAD_SECONDS = 10.0
     CATCH_UP_LIMIT = 500
     CATCH_UP_INTERVAL = 900.0
+
+    LINK_AGAIN_SECONDS = 86400
+    # BitChord keeps the 5,000 links it used last, so all of these are sent before newer ones have replaced them.
+    # It asks only for what is newer than the last link it got, and that may be one of a song just played.
+    SEND_LINKS_AGAIN_SECONDS = 86400
+    MAX_NAME_LINKS = 2500
+    LINKS_AT_ONCE = 500
 
     SPOTIFY_BOT_LIMIT = 100  # the bot reads Spotify's public page, which lists the first 100 songs
     MIN_WHOLE_PLAYLIST = 5
@@ -310,6 +375,9 @@ class Harvester:
         self._reply_context: dict[tuple[int, int, int], tuple[str, float]] = {}
         self._job_reply_ctx: dict[tuple[int, int], tuple[list[dict[str, Any]], float]] = {}
         self._recent_job_ctx: deque[tuple[dict[str, Any], float]] = deque(maxlen=64)
+        # The songs of playlists the archiver made, by the command that asked a bot for one.
+        self._next_links = 0.0
+        self._expected: OrderedDict[tuple[int, int], list[dict[str, Any]]] = OrderedDict()
         self._archive_send_times: deque[float] = deque(maxlen=64)
         self._archive_burst_limit: int = 5
         self._archive_pace_interval: float = 3.2
@@ -364,6 +432,10 @@ class Harvester:
                 self._job_reply_ctx.pop(k, None)
             while len(self._job_reply_ctx) > self._JOB_CTX_MAX:
                 self._job_reply_ctx.pop(next(iter(self._job_reply_ctx)), None)
+
+    def expect_songs(self, chat_id: int, msg_id: int, songs: list[dict[str, Any]]) -> None:
+        """The bot will answer message ``msg_id`` with these songs, numbered in this order."""
+        self._remember(self._expected, (int(chat_id), int(msg_id)), songs, cap=16)
 
     def register_batch_job_messages(
         self, chat_id: int, msg_id: int, job_ctxs: list[dict[str, Any]]
@@ -492,6 +564,7 @@ class Harvester:
                 self._copy_wake.clear()
                 if self.client is not None:
                     await self.drain_copies()
+                    await self.link_unsearchable()
                 self.catching_up = False
                 try:
                     await asyncio.wait_for(self._copy_wake.wait(), timeout=5.0)
@@ -876,9 +949,22 @@ class Harvester:
             self.logs.info("filter", f"[{bot_kind}] {reason}: {attrs.get('file_name') or msg_id}")
             return "rejected", reason
 
+        quality = ""
+        if track.format == "flac" and listed_qualities(attrs.get("caption")):
+            if own := await self.quality_in_file(message):
+                track.bit_depth, track.sample_rate = own
+            quality = f"{track.bit_depth}bit-{track.sample_rate:g}kHz FLAC"
+
+        asked = asked_song(track, self._expected.get((chat_id, reply_to or 0)) or [])
+        names = []
+        if asked and is_translated(track.title, asked["title"]):
+            names.append([track.title, track.artist])
+            track.title, track.artist = str(asked["title"]), str(asked["artists"])
+            track.norm_title, track.norm_artist = normalize_title(track.title), normalize_artist(track.artist)
+
         caption_override = ""
         if inherited_header:
-            caption_override = _build_batch_track_caption(inherited_header, track.title)
+            caption_override = _build_batch_track_caption(inherited_header, track.title, quality)
             track.caption = caption_override
 
         context = job_ctx or self.resolve_job_context(chat_id, reply_to, track)
@@ -887,6 +973,8 @@ class Harvester:
             priority = int(job.get("priority") or 0)
         elif context is not None:
             priority = job_priority(str(context.get("source") or "webhook"))
+        if context is None and asked:
+            context = {"title": asked["title"], "artists": asked["artists"], "duration": asked["duration"], "names": names}
         self._remember(self._live_messages, key, message, cap=256)
         await self.db.stage_copy(
             chat_id,
@@ -898,6 +986,20 @@ class Harvester:
             priority=priority,
         )
         return "staged", ""
+
+    async def quality_in_file(self, message: Any) -> tuple[int, float] | None:
+        """What a FLAC file says about itself. Its first bytes are enough."""
+
+        async def head() -> bytes:
+            async for chunk in self.client.iter_download(message.document, request_size=4096, limit=1):
+                return bytes(chunk)
+            return b""
+
+        try:
+            return read_flac_quality(await asyncio.wait_for(head(), self.HEAD_SECONDS))
+        except Exception as exc:
+            self.logs.warn("harvester", f"Couldn't read the quality inside file #{message.id}: {exc!r}")
+            return None
 
     async def process_group_message(self, message: Any) -> str:
         """Filter, deduplicate and copy a single bot upload into the Archive."""
@@ -947,13 +1049,14 @@ class Harvester:
         batch: list[dict[str, Any]] = []
         for item in due:
             existing = await self._find_existing(item)
-            single = existing is not None or bool(item["caption_override"])
-            if single:
+            if existing is not None:
                 if not batch:
                     await self._settle_copy(item, lambda it=item, ex=existing: self._copy_one(it, ex))
                     return
                 continue
             if batch and item["chat_id"] != batch[0]["chat_id"]:
+                continue
+            if batch and bool(item["caption_override"]) != bool(batch[0]["caption_override"]):
                 continue
             if any(self._same_recording(item["track"], other["track"]) for other in batch):
                 continue
@@ -963,7 +1066,7 @@ class Harvester:
         if len(batch) == 1:
             await self._settle_copy(batch[0], lambda: self._copy_one(batch[0], None))
         elif batch:
-            await self._forward_batch(batch)
+            await self._copy_batch(batch)
 
     @staticmethod
     def _same_recording(a: Any, b: Any) -> bool:
@@ -978,14 +1081,34 @@ class Harvester:
             track.norm_title, track.norm_artist, track.version_tag, track.duration
         )
 
-    async def _forward_batch(self, batch: list[dict[str, Any]]) -> None:
-        """Forward several tracks in one call. Anything Telegram skips is retried on its own."""
-        cfg = self.config_mgr.config
+    async def _send_batch(self, batch: list[dict[str, Any]]) -> Any:
+        """Copy several tracks in one call. Songs of an album have no caption, so they are sent anew with one."""
+        archive_peer, chat_id = int(self.config_mgr.config.archive_channel_id), int(batch[0]["chat_id"])
         ids = [int(item["msg_id"]) for item in batch]
+        if not batch[0]["caption_override"]:
+            return await self.client.forward_messages(archive_peer, ids, from_peer=chat_id, drop_author=True)
+        lost = [i for i in ids if (chat_id, i) not in self._live_messages]
+        if lost:
+            for message in await self.client.get_messages(chat_id, ids=lost):
+                if message is not None:
+                    self._remember(self._live_messages, (chat_id, int(message.id)), message, cap=256)
         try:
-            sent = await self.client.forward_messages(
-                int(cfg.archive_channel_id), ids, from_peer=int(batch[0]["chat_id"]), drop_author=True
+            return await self.client.send_file(
+                archive_peer,
+                file=[self._live_messages[chat_id, i].media for i in ids],
+                caption=[item["caption_override"] for item in batch],
             )
+        except FloodWaitError:
+            raise
+        except Exception:
+            for i in ids:  # a file can't be sent by an old message forever, so fetch them again
+                self._live_messages.pop((chat_id, i), None)
+            raise
+
+    async def _copy_batch(self, batch: list[dict[str, Any]]) -> None:
+        """Copy several tracks in one call. Anything Telegram skips is retried on its own."""
+        try:
+            sent = await self._send_batch(batch)
         except FloodWaitError as exc:
             self._note_flood()
             wait_s = int(getattr(exc, "seconds", 0) or 0) + 2
@@ -1150,11 +1273,16 @@ class Harvester:
         row = await self.db.find_track_by_msg(new_msg_id)
         self._note_copied(item, row)
         context = await self._context_of(item)
+        link = None
+        if searched_differently(row["title"], row["artist"]):
+            song = (int(row["id"]), new_msg_id, row["title"], row["artist"], row["duration"])
+            await self.db.link_songs(int(self.config_mgr.config.archive_channel_id or 0), [song])
+            link = {"media_id": f"title:{row['id']}"}
         if context and context.get("media_id"):
             await self._map_to_track(context, row, event="archived")
         else:
             await self._learn_names(context, row)
-            self._publish_track("archived", row)
+            self._publish_track("archived", row, link)
         self.logs.info(
             "harvester",
             f"Archived: {track.title} — {track.artist or 'Unknown'} "
@@ -1550,6 +1678,48 @@ class Harvester:
             self.wake_event.set()
         return outcomes
 
+    LEARNED = ("title", "artist", "norm_title", "norm_artist", "version_tag", "bit_depth", "sample_rate", "caption")
+
+    async def name_links_for(self, device: str) -> list[dict[str, Any]]:
+        """All links of link_unsearchable(), once a day for each device."""
+        if not await self.db.get_meta("names_linked_at"):
+            return []
+        key, now = hashlib.sha1(device.encode()).hexdigest()[:12], int(time.time())
+        sent = json.loads(await self.db.get_meta("name_links_sent") or "{}")
+        if now - sent.get(key, 0) < self.SEND_LINKS_AGAIN_SECONDS:
+            return []
+        await self.db.set_meta("name_links_sent", json.dumps({**dict(list(sent.items())[-20:]), key: now}))
+        return await self.db.name_links()
+
+    async def link_unsearchable(self) -> None:
+        """Make links for the songs whose names it searches for in another way than Telegram has them.
+
+        It doesn't ask for such a song: its own list of the archive says that the song is there.
+        """
+        channel = self.config_mgr.config.archive_channel_id
+        if channel is None or time.monotonic() < self._next_links:
+            return
+        self._next_links = time.monotonic() + 3600.0
+        if time.time() - float(await self.db.get_meta("names_linked_at") or 0) < self.LINK_AGAIN_SECONDS:
+            return
+        rows = await self.db.conn.read_aside(
+            "SELECT id, archive_msg_id, title, artist, duration FROM tracks ORDER BY id DESC", ()
+        )
+
+        def pick() -> list[tuple[Any, ...]]:
+            odd = [tuple(r) for r in rows if searched_differently(r["title"], r["artist"])]
+            odd.sort(key=lambda r: not searched_differently(r[2]))  # a song can still be found without its artist
+            return odd[: self.MAX_NAME_LINKS]
+
+        songs = await netutil.run_blocking(pick)
+        for at in range(0, len(songs), self.LINKS_AT_ONCE):
+            if at:
+                await asyncio.sleep(1.0)  # BitChord reads them by the second they were written in, 2,000 at a time
+            await self.db.link_songs(int(channel), songs[at : at + self.LINKS_AT_ONCE])
+        await self.db.set_meta("names_linked_at", str(int(time.time())))
+        if songs:
+            self.logs.info("harvester", f"Linked {len(songs)} songs that BitChord can't find by their names.")
+
     async def _index(self, message: Any) -> bool:
         """Note a song that is in the archive already. False for anything else."""
         attrs = extract_message_audio_attrs(message)
@@ -1562,6 +1732,10 @@ class Harvester:
             known = await self.db.find_track_by_msg(int(message.id))
             if known is not None:  # it may have been corrected since
                 track = replace(track, artist=known["artist"], norm_artist=known["norm_artist"], album=track.album or known["album"])
+        if listed_qualities(track.caption) or has_foreign_script(track.title):
+            known = await self.db.find_track_by_msg(int(message.id))
+            if known is not None:  # what was found out about the song since is worth more than its caption
+                track = replace(track, **{k: known[k] for k in self.LEARNED})
         await self.db.upsert_track(int(message.id), track, commit=False)
         return True
 

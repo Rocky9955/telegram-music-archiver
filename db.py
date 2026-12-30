@@ -20,6 +20,7 @@ from parser import (
     extract_version_tag,
     clean_text,
     make_album_dedupe_key,
+    make_dedupe_key,
     normalize_artist,
     normalize_title,
     song_belongs_to_album,
@@ -370,6 +371,27 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_discovery_songs_played
                 ON discovery_songs(state) WHERE played=1;
 
+            CREATE TABLE IF NOT EXISTS discovery_artists (
+                key TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                visits INTEGER NOT NULL DEFAULT 0,
+                left INTEGER NOT NULL DEFAULT 0,  -- albums that aren't on the list yet
+                read_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS discovery_albums (
+                key TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                artists TEXT NOT NULL DEFAULT '',
+                link TEXT NOT NULL DEFAULT '{}',
+                place INTEGER NOT NULL DEFAULT 0,  -- the lowest goes first
+                state TEXT NOT NULL DEFAULT 'new',
+                tried TEXT NOT NULL DEFAULT '',  -- bots that can't get it
+                failed INTEGER NOT NULL DEFAULT 0,
+                bot TEXT NOT NULL DEFAULT '',
+                job_id INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_discovery_albums_next ON discovery_albums(state, place);
+
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -377,7 +399,19 @@ class Database:
             """
         )
         # Safe in-place migrations for existing databases: columns are only ever added.
-        await self._add_missing_columns("discovery_songs", {"shown_at": "INTEGER NOT NULL DEFAULT 0"})
+        # soon: an album lacks this song, so it isn't left for the night
+        if "soon" in await self._add_missing_columns(
+            "discovery_songs", {"shown_at": "INTEGER NOT NULL DEFAULT 0", "soon": "INTEGER NOT NULL DEFAULT 0"}
+        ):
+            await self._conn.execute("UPDATE discovery_songs SET soon=1 WHERE state='new' AND video_id=''")
+        await self._conn.execute("CREATE INDEX IF NOT EXISTS idx_discovery_songs_soon ON discovery_songs(state) WHERE soon=1")
+        if not await self.get_meta("albums_by_namesakes_removed"):
+            # Listed before albums of other artists with the same name were told apart. The rest is found again.
+            await self._conn.execute(
+                "DELETE FROM discovery_albums WHERE state='new' AND (link LIKE '%\"qobuz\"%' OR link LIKE '%\"apple\"%')"
+            )
+            await self._conn.execute("UPDATE discovery_artists SET left=MAX(left, 1)")
+            await self.set_meta("albums_by_namesakes_removed", "1")
         added = await self._add_missing_columns(
             "queue_jobs",
             {
@@ -874,6 +908,27 @@ class Database:
         await self.conn.commit()
         return corrected
 
+    async def set_track_quality(self, track_id: int, bit_depth: int, sample_rate: float) -> None:
+        await self.conn.execute(
+            "UPDATE tracks SET bit_depth=?, sample_rate=?, updated_at=? WHERE id=?",
+            (int(bit_depth), float(sample_rate), _utc_now(), int(track_id)),
+        )
+        self._library_changed()
+        await self.conn.commit()
+
+    async def rename_track(self, track_id: int, title: str, artist: str) -> None:
+        """Give an archived track another title and artist. It is still found by the old ones."""
+        cur = await self.conn.execute("SELECT title, artist FROM tracks WHERE id=?", (int(track_id),))
+        old = await cur.fetchone()
+        if old is None:
+            return
+        await self.conn.execute(
+            "UPDATE tracks SET title=?, artist=?, norm_title=?, norm_artist=?, version_tag=?, updated_at=? WHERE id=?",
+            (title, artist, normalize_title(title), normalize_artist(artist), extract_version_tag(title), _utc_now(), int(track_id)),
+        )
+        self._library_changed()
+        await self.add_track_aliases(int(track_id), [(str(old["title"]), str(old["artist"]))])
+
     async def forget_tracks(self, archive_msg_ids: list[int]) -> int:
         """Drop tracks whose archive message is gone, so they can be requested again."""
         removed = 0
@@ -1025,6 +1080,27 @@ class Database:
         )
         await self.conn.commit()
         return await self.get_media_mapping(mid)
+
+    async def link_songs(self, chat_id: int, songs: list[tuple[int, int, str, str, int]]) -> None:
+        """Links that carry only names: (id, message, title, artist, duration) of songs that a search can't find."""
+        now = _utc_now()
+        await self.conn.executemany(
+            "INSERT INTO media_mappings(media_id, chat_id, msg_id, title, artists, duration, track_id, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_id) DO UPDATE SET msg_id=excluded.msg_id, "
+            "title=excluded.title, artists=excluded.artists, duration=excluded.duration, updated_at=excluded.updated_at "
+            "WHERE msg_id!=excluded.msg_id OR title!=excluded.title OR artists!=excluded.artists",
+            [
+                (f"title:{track}", int(chat_id), msg, title[:200], artist[:200], int(duration or 0), track, now)
+                for track, msg, title, artist, duration in songs
+            ],
+        )
+        await self.conn.commit()
+
+    async def name_links(self) -> list[dict[str, Any]]:
+        rows = await self.conn.read_aside(
+            "SELECT * FROM media_mappings WHERE media_id LIKE 'title:%' ORDER BY updated_at", ()
+        )
+        return [self._format_mapping(r) for r in rows]
 
     async def get_media_mapping(self, media_id: str) -> dict[str, Any] | None:
         mid = (media_id or "").strip()
@@ -1180,13 +1256,17 @@ class Database:
     async def find_active_album_job(
         self, song_title: str, song_album: str, song_artists: str = ""
     ) -> dict[str, Any] | None:
-        """Return an active (pending/processing) album job that already covers this song, if any."""
+        """Return an active (pending/processing) album job that already covers this song, if any.
+
+        Nobody waits for an album that wasn't asked for: a song alone is here much sooner.
+        """
         if not (song_album or "").strip() and not (song_title or "").strip():
             return None
         cur = await self.conn.execute(
             "SELECT id, album, title, artists FROM queue_jobs "
             "WHERE kind IN ('album', 'alac_album') AND status IN ('pending', 'processing', 'archiving') "
-            "ORDER BY id ASC"
+            "AND priority<? ORDER BY id ASC",
+            (PRIORITY_DISCOVERY,),
         )
         for job_id, album, title, artists in await cur.fetchall():
             if song_belongs_to_album(
@@ -1307,6 +1387,7 @@ class Database:
         media_id: str = "",
         priority: int | None = None,
         store: str = "",
+        detail: dict[str, Any] | None = None,
     ) -> tuple[str, int | None]:
         """Deduplicate against media_mappings, archived tracks, downloaded albums, and active queue jobs."""
         query, title, artists, album = clean_text(query, 2000), clean_text(title), clean_text(artists), clean_text(album)
@@ -1378,8 +1459,8 @@ class Database:
             """
             INSERT INTO queue_jobs (
                 kind, query, title, artists, album, duration, media_id, dedupe_key,
-                source, status, priority, covered_by, store, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                source, status, priority, covered_by, store, detail, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 kind,
@@ -1395,6 +1476,7 @@ class Database:
                 priority,
                 covering_id,
                 store,
+                json.dumps(detail, ensure_ascii=False) if detail else "",
                 now,
                 now,
             ),
@@ -1404,7 +1486,7 @@ class Database:
         if covering_id:
             await self.raise_priority(covering_id, priority)
             return "already_queued", covering_id
-        if kind in {"album", "alac_album"}:
+        if kind in {"album", "alac_album"} and priority < PRIORITY_DISCOVERY:
             await self.cover_songs_with_album(new_id, album or title, artists)
         return "queued", new_id
 
@@ -1475,6 +1557,15 @@ class Database:
         )
         row = await cur.fetchone()
         return int(row["c"] or 0) if row is not None else 0
+
+    async def add_discovery_songs(self, songs: list[tuple[str, str, int]]) -> None:
+        """Songs an album lacks. They have no YouTube ID, so none is a start for a search (read=1)."""
+        await self.conn.executemany(
+            "INSERT INTO discovery_songs(key, video_id, title, artists, duration, read, soon) VALUES(?, '', ?, ?, ?, 1, 1) "
+            "ON CONFLICT(key) DO UPDATE SET soon=1",
+            [(make_dedupe_key(title, artists), title, artists, int(duration)) for title, artists, duration in songs],
+        )
+        await self.commit()
 
     async def requested_work_due(self) -> bool:
         """Is a song, album or playlist that someone asked for ready to start?"""

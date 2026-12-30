@@ -161,6 +161,7 @@ class AppConfig:
     archive_channel_id: int | None = None
 
     bot_backup: str = ""
+    use_backup: bool = True  # the switch on the dashboard, for times when the bot is down
     bot_alac: str = ""
     bot_lossless: str = ""
 
@@ -178,6 +179,7 @@ class AppConfig:
     discovery_enabled: bool = False  # run every night by itself
     discovery_user: str = ""  # ListenBrainz user name; the listening history is public
     discovery_per_hour: int = 100
+    discovery_albums_per_day: int = 90  # for each bot; both allow 100
     discovery_manual: str = ""  # "run" or "stop" after the button was pressed, until the time below
     discovery_manual_until: int = 0
 
@@ -388,7 +390,7 @@ class ConfigManager:
                     value = _clean_sp_dc(value)
                 elif key == "discovery_user":
                     value = _clean_listenbrainz_user(value)
-                elif key == "discovery_enabled":
+                elif key in {"discovery_enabled", "use_backup"}:
                     value = value is True
                 elif key == "tidal_country":
                     value = str(value or "").strip().upper()
@@ -400,6 +402,7 @@ class ConfigManager:
                     "album_idle_timeout",
                     "max_flood_wait",
                     "discovery_per_hour",
+                    "discovery_albums_per_day",
                     "port",
                     "telegram_api_id",
                 }:
@@ -428,6 +431,7 @@ class ConfigManager:
             "requests_channel_id": cfg.requests_channel_id,
             "archive_channel_id": cfg.archive_channel_id,
             "bot_backup": cfg.bot_backup,
+            "use_backup": cfg.use_backup,
             "bot_alac": cfg.bot_alac,
             "bot_lossless": cfg.bot_lossless,
             "tidal_client_id": cfg.tidal_client_id,
@@ -445,6 +449,7 @@ class ConfigManager:
             "discovery_enabled": cfg.discovery_enabled,
             "discovery_user": cfg.discovery_user,
             "discovery_per_hour": cfg.discovery_per_hour,
+            "discovery_albums_per_day": cfg.discovery_albums_per_day,
             "step_timeout": cfg.step_timeout,
             "alac_mode_timeout": cfg.alac_mode_timeout,
             "download_timeout": cfg.download_timeout,
