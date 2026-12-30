@@ -198,7 +198,7 @@ async def test_stop_is_for_albums_too_and_zero_turns_them_off(tmp_path: Path, mo
         assert not d.is_on()
 
 
-async def test_songs_an_album_lacks_are_fetched_alone_and_right_away(tmp_path: Path, monkeypatch):
+async def test_songs_an_album_lacks_come_first_at_night(tmp_path: Path, monkeypatch):
     shops = Shops({"Played": {"Known": (("tidal", "apple"), [f"K{i}" for i in range(12)]), "Whole": (("tidal",), ["K0", "K1", "K2"])}})
     async with Rig(tmp_path, bots(shops), shops) as rig:
         for i in range(7):
@@ -213,22 +213,20 @@ async def test_songs_an_album_lacks_are_fetched_alone_and_right_away(tmp_path: P
         lacking = await rig.db.conn.fetch("SELECT * FROM discovery_songs WHERE video_id=''")
         assert sorted(r["title"] for r in lacking) == ["K10", "K11", "K7", "K8", "K9"]
         assert {r["read"] for r in lacking} == {1}  # without a YouTube ID they can't lead to others
-        # They are asked for by day, a few at a time, although no other single song is.
-        await rig.db.conn.execute("INSERT INTO discovery_songs(key, video_id, title, artists) VALUES('k', 'v', 'Radio', 'X')")
-        jobs = await rig.db.list_queue()
-        assert {j["title"] for j in jobs} < {"K10", "K11", "K7", "K8", "K9"} and {j["store"] for j in jobs} == {"backup"} and d.status()["state"] == "albums"
-        # A stop takes them back, and they go on after it.
-        d.stop_now()
-        await d.rest()
-        assert await rig.db.list_queue() == []
-        d.start_now()
+        # By day none of them is asked for. At night they go before everything else.
+        await rig.db.conn.execute("INSERT INTO discovery_songs(key, video_id, title, artists, votes) VALUES('k', 'v', 'Radio', 'X', 99)")
+        d._next_song.clear()
+        await d.step()
+        assert await rig.db.list_queue() == [] and d.status()["state"] == "albums"
+        d._now = lambda: india(2, 5)
+        order = []
         for _ in range(12):
             d._next_song.clear()
             await d.step()
             while (job := await rig.db.claim_next_job()) is not None:
+                order.append(job["title"])
                 await rig.db.complete_job(job["id"], "done")
-        songs = {r["title"]: r["state"] for r in await rig.db.conn.fetch("SELECT * FROM discovery_songs")}
-        assert songs == {**dict.fromkeys(["K10", "K11", "K7", "K8", "K9"], "saved"), "Radio": "new"}
+        assert sorted(order[:5]) == ["K10", "K11", "K7", "K8", "K9"] and order[5:] == ["Radio"]
 
 
 @pytest.mark.parametrize("songs, archived, fetched", [(12, 6, True), (12, 7, False), (30, 22, True), (30, 23, False), (3, 1, True)])
@@ -245,15 +243,14 @@ async def test_an_album_must_bring_enough_new_songs(tmp_path: Path, monkeypatch,
         assert len(waiting) == (0 if fetched else songs - archived)
 
 
-async def test_what_did_not_arrive_is_asked_for_alone(tmp_path: Path, monkeypatch):
+async def test_what_did_not_arrive_waits_for_the_night(tmp_path: Path, monkeypatch):
     shops = Shops({"Played": {"Album": (("tidal",), ["One", "Two", "Atmos", "Four"])}})
     async with Rig(tmp_path, bots(shops, skip={"Atmos"}), shops) as rig:
         d = await start(rig, monkeypatch, [listen("x", "Played")])
         await run(rig, d)
         assert await rig.titles() == ["Four", "One", "Two"] and await states(rig) == {"Album": "saved"}
         assert [r["title"] for r in await rig.db.conn.fetch("SELECT title FROM discovery_songs WHERE soon=1")] == ["Atmos"]
-        # No store has it alone, so it is given up without a place among the songs that need attention.
-        assert await rig.db.count_jobs("failed") == 0
+        assert [j["kind"] for j in await rig.db.list_queue()] == ["album"]  # no single song by day
 
 
 async def test_an_album_one_bot_cannot_get_goes_to_the_other(tmp_path: Path, monkeypatch):
@@ -477,39 +474,30 @@ async def test_the_list_from_before_is_cleaned_once(tmp_path: Path):
             assert sorted(await states(rig)) == ["S", "T"]
 
 
-async def test_without_the_backup_bot_the_other_two_take_turns_with_them(tmp_path: Path, monkeypatch):
+async def test_they_keep_to_the_hours_of_each_bot(tmp_path: Path, monkeypatch):
     async with Rig(tmp_path, bots(Shops({})), Shops({})) as rig:
         d = await start(rig, monkeypatch, [], per_day=1)
         del rig.w.pick_bots
         await d._read_history()
         rig.cfg.update(discovery_per_hour=360)
         await rig.db.add_discovery_songs([(f"Lacking {i}", "X", 200) for i in range(400)])
-        await rig.db.conn.execute("INSERT INTO discovery_songs(key, video_id, title, artists) VALUES('k', 'v', 'Radio', 'X')")
         d.MAX_ACTIVE = d.MAX_ASKED = 10_000
         clock = [time.monotonic()]
         monkeypatch.setattr(discovery.time, "monotonic", lambda: clock[0])
 
         async def five_minutes(hour):
-            before = await rig.db.list_queue(limit=500)
+            before = {j["id"] for j in await rig.db.list_queue(limit=500)}
             d._now = lambda: india(2, hour)
             for _ in range(61):
                 await d.step()
                 clock[0] += 5.0
-            new = (await rig.db.list_queue(limit=500))
-            assert "Radio" not in [j["title"] for j in new]
-            stores = [j["store"] for j in new if j["id"] not in {b["id"] for b in before}]
+            stores = [j["store"] for j in await rig.db.list_queue(limit=500) if j["id"] not in before]
             return {b: stores.count(b) for b in ("backup", "lossless", "alac")}
 
-        got = await five_minutes(14)
-        assert 9 <= got["backup"] <= 11 and got["lossless"] == got["alac"] == 0  # at once, by day
+        assert sum((await five_minutes(14)).values()) == 0
+        got = await five_minutes(1)
+        assert 9 <= got["backup"] <= 11 and got["lossless"] == got["alac"] == 0
         rig.w.use_backup(False)
-        for hour in (14, 1):  # by day and before four in the morning
-            got = await five_minutes(hour)
-            assert got["backup"] == 0 and 9 <= got["lossless"] + got["alac"] <= 11 and abs(got["lossless"] - got["alac"]) <= 1
-        got = await five_minutes(5)  # their own hours: two a minute each, and what albums lack goes first
-        assert 9 <= got["lossless"] <= 11 and 9 <= got["alac"] <= 11
-        rig.w.use_backup(True)
-        rig.w._resting_until["backup"] = clock[0] + 1e6  # down, although it is switched on
-        for hour in (14, 1):
-            got = await five_minutes(hour)
-            assert got["backup"] == 0 and 9 <= got["lossless"] + got["alac"] <= 11
+        assert sum((await five_minutes(1)).values()) == 0
+        got = await five_minutes(5)
+        assert got["backup"] == 0 and 9 <= got["lossless"] <= 11 and 9 <= got["alac"] <= 11
