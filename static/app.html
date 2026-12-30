@@ -98,6 +98,7 @@ button:disabled{opacity:.5;cursor:default}
   </div>
   <div class="stats"><div><b id="total">0</b> songs in Maestro</div><div><b id="hires">0</b> Hi-Res</div><div><b id="today">0</b> added today</div></div>
   <div class="row" id="picks-now" style="margin-bottom:18px" hidden><i class="dot off" data-dot="picks-now"></i><div class="grow"><div>Picked for you</div><div class="small dim" id="s-picks-now"></div></div><button data-picks></button></div>
+  <div id="spare" style="margin-bottom:18px" hidden><label class="check"><input type="checkbox" id="use-spare"><span>Use <span id="spare-name"></span></span></label><div class="small dim" id="s-spare" style="margin:4px 0 0 26px"></div></div>
   <div class="tabs" id="tabs"><button data-t="active">In progress <span></span></button><button data-t="failed">Needs attention <span></span></button><button data-t="finished">Finished <span></span></button></div><div id="tools" class="row wrap small"></div><div id="items"></div>
 </section>
 
@@ -163,10 +164,10 @@ button:disabled{opacity:.5;cursor:default}
 
   <details><summary><h2>Picked for you</h2><span class="end small dim row"><i class="dot off" data-dot="picks"></i><span id="s-picks"></span></span></summary><div>
     <p class="dim small">Finds songs similar to those you play and saves them before you ask. Songs you ask for always go first. Your user name on listenbrainz.org is enough, no password or token.</p>
-    <label class="check"><input type="checkbox" id="p-on">Run every night from 12 am to 8 am (India time)</label>
-    <div class="two"><div><label for="p-user">ListenBrainz user name</label><input id="p-user" autocomplete="off" autocapitalize="off" spellcheck="false"></div><div><label for="p-rate">Songs per hour, at most</label><input id="p-rate" type="number" min="1" max="360"></div></div>
-    <div class="row wrap"><button class="main" data-save>Save</button><button data-picks></button></div>
-    <p class="dim small">You can start and stop it at any time. A start lasts until 8 am, a stop until 12 am.</p>
+    <label class="check"><input type="checkbox" id="p-on">Run by itself: albums all day, single songs from 12 am to 8 am (India time)</label>
+    <div class="two"><div><label for="p-user">ListenBrainz user name</label><input id="p-user" autocomplete="off" autocapitalize="off" spellcheck="false"></div><div><label for="p-rate">Songs per hour, at most</label><input id="p-rate" type="number" min="1" max="360"></div><div><label for="p-albums">Albums a day from each bot</label><input id="p-albums" type="number" min="0" max="100"></div></div>
+    <div class="row wrap"><button class="main" data-save>Save</button><button data-picks></button><button data-picks="songs" id="p-songs" hidden>Get single songs now</button></div>
+    <p class="dim small">You can start and stop it at any time. A stop lasts until 12 am. Single songs started by hand go on until 8 am.</p>
     <div id="picks"></div>
   </div></details>
 
@@ -328,6 +329,7 @@ async function refresh(all = false) {
   if (view === 'home' && !typing()) drawItems();  // a running song's step comes with the status
   if (view === 'home' && loadLibrary.total !== s.library.total && Date.now() - loadLibrary.at > 15000) loadLibrary();
   drawPicks();
+  drawSpareBot();
   if (view === 'set') { drawServer(); drawBackup(); }
 }
 $('notes').onclick = e => {
@@ -616,7 +618,7 @@ const FIELDS = {
   'b-lossless': 'bot_lossless', 'b-alac': 'bot_alac', 'b-backup': 'bot_backup', 'c-timeout': 'download_timeout',
   't-id': 'tidal_client_id', 't-secret': 'tidal_client_secret', 't-country': 'tidal_country',
   'q-token': 'qobuz_user_auth_token', 'q-app': 'qobuz_app_id', 'sp-dc': 'spotify_sp_dc',
-  'p-on': 'discovery_enabled', 'p-user': 'discovery_user', 'p-rate': 'discovery_per_hour',
+  'p-on': 'discovery_enabled', 'p-user': 'discovery_user', 'p-rate': 'discovery_per_hour', 'p-albums': 'discovery_albums_per_day',
 };
 const SAVED = Object.keys(FIELDS).filter(id => !/^(tg|wh)-/.test(id));
 let loaded = false, chats = [];
@@ -731,6 +733,7 @@ async function save() {
   body.tidal_country = (body.tidal_country || 'US').toUpperCase();
   body.download_timeout = Number(body.download_timeout) || 180;
   body.discovery_per_hour = Number(body.discovery_per_hour) || 100;
+  body.discovery_albums_per_day = Number(body.discovery_albums_per_day) || 0;
   if (body.discovery_enabled && !body.discovery_user) throw new Error('Enter your ListenBrainz user name first.');
   for (const id of ['c-arch', 'c-req', 'c-g1', 'c-g2']) {
     if (valueOf(id) && !/^-?\d+$/.test(valueOf(id))) throw new Error(`Choose "${valueOf(id)}" from the list, or enter its ID.`);
@@ -772,30 +775,49 @@ $('tg-code-ok').onclick = () => act($('tg-code-ok'), async () => {
 $('tg-reconnect').onclick = () => act($('tg-reconnect'), async () => { await api('/api/setup/telegram/reconnect', {}, { timeout: 30000 }); say('Telegram is connected'); loadSettings(); refresh(); });
 $('tg-out').onclick = () => confirm('Sign out of Telegram? Downloads stop until you sign in again.') && act($('tg-out'), async () => { await api('/api/setup/telegram/logout', {}); say('Signed out of Telegram'); loadSettings(); refresh(); });
 
+function drawSpareBot() {
+  const b = status?.backup_bot;
+  if (!b || $('use-spare').disabled) return;
+  $('spare').hidden = !b.set_up;
+  $('use-spare').checked = b.on;
+  $('spare-name').textContent = b.name;
+  $('s-spare').textContent = !b.on ? 'Switched off. Songs you ask for come from the other bots.'
+    : b.resting ? `Not answering, next try in ${Math.ceil(b.resting / 60)} min. Songs you ask for come from the other bots.` : 'For single songs.';
+}
+$('use-spare').onchange = () => act($('use-spare'), async () => {
+  const on = $('use-spare').checked;
+  await api('/api/bots/backup', { on });
+  await refresh();
+  say(on ? 'Switched on' : 'Switched off');
+}).then(drawSpareBot);
+
 function drawPicks() {
   const p = status?.discovery;
   if (!p) return;
   const on = p.state !== 'off', text = p.problem || {
-    off: p.nightly && p.ready ? 'Stopped, starts at 12 am' : 'Stopped', reading: 'Learning what you like', yielding: 'Waiting for other downloads',
-    empty: 'Looking for more songs', running: 'Running until 8 am',
+    off: p.nightly && p.ready ? 'Stopped until 12 am' : 'Stopped', reading: 'Learning what you like', yielding: 'Waiting for other downloads',
+    empty: 'Looking for more songs', running: 'Running, single songs until 8 am', albums: 'Getting albums',
   }[p.state];
   light('picks', on && !p.problem, text);
   light('picks-now', on && !p.problem, text + (p.saved ? `, ${plural(p.saved, 'song')} saved so far` : ''));
   $('picks-now').hidden = !p.ready;
-  for (const b of document.querySelectorAll('[data-picks]')) {
+  $('p-songs').hidden = !on || p.songs;
+  for (const b of document.querySelectorAll('[data-picks]:not(#p-songs)')) {
     b.textContent = on ? 'Stop' : 'Start now';
     b.dataset.picks = on ? 'stop' : 'start';
   }
+  const a = p.albums || {};
   paint($('picks'), p.new == null ? '' : [
+    ['Albums today', a.per_day ? `${num(a.today)} of ${num(a.per_day)}` : null], ['Albums saved', a.saved], ['Albums on the list', a.new],
     ["In today's playlist", status.picks?.songs || null], ['Saved for you', p.saved], ['Played since', p.played], ['Still on the list', p.new],
     ['Already in Maestro', p.have], ['Not available', p.missing],
-  ].filter(([, v]) => v != null).map(([k, v]) => `<div class="kv"><span class="dim">${k}</span><span>${num(v)}</span></div>`).join(''));
+  ].filter(([, v]) => v != null).map(([k, v]) => `<div class="kv"><span class="dim">${k}</span><span>${typeof v === 'number' ? num(v) : v}</span></div>`).join(''));
 }
 for (const b of document.querySelectorAll('[data-picks]')) b.onclick = () => act(b, async () => {
   const what = b.dataset.picks;
-  await api('/api/discovery/' + what, {});
+  await api('/api/discovery/' + (what === 'stop' ? 'stop' : 'start'), { songs: what === 'songs' });
   await refresh();  // a newer answer, so one that was already on its way can't undo it
-  say(what === 'start' ? 'Running until 8 am' : 'Stopped');
+  say({ start: 'Started', stop: 'Stopped', songs: 'Getting single songs until 8 am' }[what]);
 });
 /* ── Backup ── */
 let backups = null;
